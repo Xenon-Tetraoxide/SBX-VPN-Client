@@ -138,6 +138,7 @@ STACK = "gvisor"
 
 PROXY_TYPES = {"vless", "vmess", "trojan", "shadowsocks", "hysteria", "hysteria2",
                "tuic", "socks", "http", "ssh", "shadowtls", "anytls", "naive"}
+SUPPORTED_SINGBOX_TRANSPORTS = {"http", "ws", "quic", "grpc", "httpupgrade"}
 
 RULESETS = {
     "geoip-ru": "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-ru.srs",
@@ -981,10 +982,16 @@ def parse_subscription(text, *, preserve_detour=False):
                 return items, ["outbounds не является списком"], "sing-box json"
             for o in obs:
                 if isinstance(o, dict) and o.get("type") in PROXY_TYPES:
+                    tag = o.get("tag")
+                    transport = o.get("transport")
+                    if isinstance(transport, dict) and (tr_type := transport.get("type")):
+                        if not isinstance(tr_type, str) or tr_type not in SUPPORTED_SINGBOX_TRANSPORTS:
+                            errors.append(f"{tag}: транспорт {tr_type} в sing-box не поддерживается")
+                            continue
                     outbound = clean_outbound(o)
                     if preserve_detour and isinstance(o.get("detour"), str) and o["detour"]:
                         outbound["detour"] = o["detour"]
-                    items.append((o.get("tag"), outbound))
+                    items.append((tag, outbound))
             return items, errors, "sing-box json"
         except json.JSONDecodeError:
             pass
@@ -1106,7 +1113,7 @@ def update_subs(st, names=None, quiet=False):
 
 # ─── данные AxiOm ──────────────────────────────────────────────────────────────
 
-AXIOM_UA_VERSION = "4.6.1"
+AXIOM_UA_VERSION = "5.0.0"
 AXIOM_DB_VERSION = 5
 AXIOM_DB_TIMEOUT = 3.0
 
@@ -1177,10 +1184,11 @@ def axiom_locations():
         roaming = Path(os.environ.get("APPDATA") or HOME / "AppData/Roaming")
         installed = [roaming / "AxiOm/AxiOm", roaming / "AxiOm"]
         exe = Path(sys.executable if frozen_windows() else sys.argv[0]).absolute().parent
-        portable = [exe / "hiddify_portable_data", exe.parent / "hiddify_portable_data"]
+        portable = [exe / "axiom_portable_data", exe.parent / "axiom_portable_data",
+                    exe / "hiddify_portable_data", exe.parent / "hiddify_portable_data"]
     else:
         share = Path(os.environ.get("XDG_DATA_HOME") or HOME / ".local/share")
-        installed = [share / "app.hiddify.com", share / "hiddify"]
+        installed = [share / "app.axiom", share / "app.hiddify.com", share / "hiddify"]
     if override := os.environ.get("SBX_AXIOM_HOME"):
         root = Path(override).expanduser().absolute()
         if not (root / "db.sqlite").is_file():
@@ -1195,7 +1203,7 @@ def axiom_locations():
     if root is None:
         return None
     prefs = root / AXIOM_FILE
-    is_portable = root.name == "hiddify_portable_data"
+    is_portable = root.name in {"axiom_portable_data", "hiddify_portable_data"}
     if is_portable and not prefs.exists() and IS_WIN:
         prefs = next((path / AXIOM_FILE for path in installed if (path / AXIOM_FILE).is_file()),
                      installed[0] / AXIOM_FILE)
@@ -1421,7 +1429,7 @@ def axiom_fetch(url):
     if urllib.parse.urlsplit(url).scheme not in {"http", "https"}:
         raise ValueError("профиль AxiOm должен иметь URL http:// или https://")
     os_name = "windows" if IS_WIN else "linux"
-    ua = f"HiddifyNext/{AXIOM_UA_VERSION} ({os_name}) like ClashMeta v2ray sing-box"
+    ua = f"AxiOm/{AXIOM_UA_VERSION} v2 ({os_name}) like ClashMeta v2ray sing-box"
     req = urllib.request.Request(url, headers={"User-Agent": ua})
     with urllib.request.urlopen(req, timeout=30) as response:
         body = response.read().decode("utf-8-sig", "replace")
@@ -1470,7 +1478,7 @@ def axiom_profile_metadata(url, headers, override, existing_override=None):
     upload, download, total = (info.get(key) for key in ("upload", "download", "total"))
     expire = None
     if upload is not None and download is not None:
-        total = total or 920233720369
+        total = total or (1 << 50)
         expire = drift_date(info.get("expire") or 92233720368)
     else:
         upload = download = total = None
@@ -1727,13 +1735,22 @@ def all_servers(st):
 
 
 AXIOM_PROTOCOLS = {"vless": "VLESS", "hysteria2": "Hysteria2", "naive": "Naive", "shadowtls": "ShadowTLS"}
-AXIOM_TRANSPORTS = {"ws": "WebSocket", "tcp": "Reality (TCP)", "hy2": "QUIC", "naive": "HTTP/2 TLS",
-                    "stls": "ShadowTLS (TCP)"}
-AXIOM_TOKENS = {"ws": ("vless", "ws"), "tcp": ("vless", "tcp"),
+AXIOM_TRANSPORTS = {"ws": "WebSocket", "tcp": "XHTTPS", "dns": "XHTTPS (DNS)", "cdn": "WebSocket (CDN)",
+                    "reality": "Reality", "hy2": "QUIC", "naive": "HTTP/2 TLS", "stls": "ShadowTLS (TCP)", "none": ""}
+AXIOM_PROTOCOL_RANK = {"vless": 0, "hysteria2": 1, "naive": 2, "shadowtls": 3}
+AXIOM_TRANSPORT_RANK = {"reality": 0, "tcp": 1, "ws": 2, "dns": 3, "cdn": 4}
+AXIOM_LAST_RESORT = {"Russia"}
+AXIOM_TOKENS = {**{token: ("vless", token) for token in ("ws", "tcp", "dns", "cdn", "reality")},
+                "xhttp": ("vless", "tcp"),
                 **dict.fromkeys(("hy2", "hysteria2", "hysteria", "hy"), ("hysteria2", "hy2")),
                 **dict.fromkeys(("naive", "http"), ("naive", "naive")),
                 **dict.fromkeys(("stls", "shadowtls"), ("shadowtls", "stls"))}
-AXIOM_TAG = re.compile(r"^(.*?)\s*\([^)]*\)\s*\[((?ai:[a-z0-9]+))\]\s*$")
+AXIOM_TAG = re.compile(r"^(.*?)\s*(?:\([^)]*\)\s*)?\[((?ai:[a-z0-9]+))\]\s*$")
+AXIOM_TAG_V2 = re.compile(r"^([A-Z]{2})\.([^.]+)\.([^.]+)\.([^.]+)\.([^.]+)(?:\.(.+))?$")
+# Как в приложении, записи v2 доступны по ключам меню после разбора тегов.
+_AXIOM_V2_COUNTRIES = {}
+_AXIOM_V2_PROTOCOLS = {}
+_AXIOM_V2_TRANSPORTS = {}
 AXIOM_COUNTRIES = {
     "netherlands": "NL", "france": "FR", "russia": "RU", "poland": "PL", "germany": "DE",
     "united states": "US", "usa": "US", "united kingdom": "GB", "uk": "GB", "finland": "FI",
@@ -1765,9 +1782,11 @@ COUNTRY_NAMES = {
 def country_code(name):
     """Страна в названии сервера -> код ISO или None. Так же считает приложение AxiOm (ServerOption.countryCode).
 
-    Сначала флаг-эмодзи, потом название (английское или русское): целиком или словами внутри — «🇺🇸 USA dev»,
-    «USA», «United States» и «США» — одна страна.
+    Сначала ISO из тега v2, затем флаг-эмодзи и название (английское или русское):
+    «🇺🇸 USA dev», «USA», «United States» и «США» — одна страна.
     """
+    if name in _AXIOM_V2_COUNTRIES:
+        return _AXIOM_V2_COUNTRIES[name]
     flag = [ord(ch) - 0x1F1E6 for ch in name if 0x1F1E6 <= ord(ch) <= 0x1F1FF]
     if len(flag) >= 2:
         return chr(65 + flag[0]) + chr(65 + flag[1])
@@ -1790,8 +1809,19 @@ def axiom_country(options, country):
     return next((name for name in countries if code and country_code(name) == code), None)
 
 
-def axiom_classify(display):
-    match = AXIOM_TAG.fullmatch(display.strip())
+def axiom_classify(display, *, remember_v2=True):
+    display = display.strip()
+    if match := AXIOM_TAG_V2.fullmatch(display):
+        iso, name, proto, transport, typ = (field.strip() for field in match.groups()[:5])
+        if name and proto and transport and typ:
+            country = name if typ == "VPN" else f"{name} {typ}"
+            protocol, mode = proto.lower(), transport.lower()
+            if remember_v2:
+                _AXIOM_V2_COUNTRIES[country] = None if iso == "XX" else iso
+                _AXIOM_V2_PROTOCOLS[protocol] = proto
+                _AXIOM_V2_TRANSPORTS[mode] = transport
+            return country, protocol, mode
+    match = AXIOM_TAG.fullmatch(display)
     if match and (country := match[1].strip()) and (tokens := AXIOM_TOKENS.get(match[2].lower())):
         return country, *tokens
     return None
@@ -1800,6 +1830,15 @@ def axiom_classify(display):
 def axiom_flag(country):
     code = country_code(country)
     return "".join(chr(ord(letter) + 127397) for letter in code) if code else "🏳️"
+
+
+def axiom_protocol_label(protocol):
+    return AXIOM_PROTOCOLS.get(protocol, _AXIOM_V2_PROTOCOLS.get(protocol, protocol))
+
+
+def axiom_transport_label(protocol, transport):
+    return (AXIOM_TRANSPORTS.get(transport, _AXIOM_V2_TRANSPORTS.get(transport, transport))
+            or axiom_protocol_label(protocol))
 
 
 def axiom_options(servers):
@@ -1844,18 +1883,21 @@ def axiom_prefs_now(app):
 
 
 def axiom_sorted(options):
+    def order(entry):
+        (country, protocol, transport), _ = entry
+        return (country in AXIOM_LAST_RESORT, country.encode("utf-16-be"),
+                AXIOM_PROTOCOL_RANK.get(protocol, 4), protocol, AXIOM_TRANSPORT_RANK.get(transport, 5), transport)
+
     unique = {}
     for key, tag in options:
         unique.setdefault(key, tag)
-    rank = list(AXIOM_PROTOCOLS)
-    return sorted(unique.items(), key=lambda entry: (entry[0][0].encode("utf-16-be"),
-                                                     rank.index(entry[0][1]), entry[0][2]))
+    return sorted(unique.items(), key=order)
 
 
 def axiom_fastest(options, latencies):
-    delays = [(latencies[tag], tag) for _, tag in options
+    delays = [(key[0] in AXIOM_LAST_RESORT, latencies[tag], tag) for key, tag in options
               if isinstance(latencies.get(tag), int) and 0 < latencies[tag] < 65000]
-    return min(delays, key=lambda entry: entry[0])[1] if delays else None
+    return min(delays, key=lambda entry: entry[:2])[2] if delays else None
 
 
 def axiom_chosen(app, options):
@@ -2325,7 +2367,7 @@ def server_ref(server):
 
 
 def server_group(server):
-    return axiom_classify(server.get("display", server["tag"]))
+    return axiom_classify(server.get("display", server["tag"]), remember_v2=False)
 
 
 def server_country(server):
@@ -2532,6 +2574,10 @@ def build_config(st, servers, *, tun=None, api_port=None, mixed_port=None, probe
     options = axiom_options(servers) if st.get("_axiom") else []
     eligible = list(dict.fromkeys([*(tag for _, tag in options), *axiom_extras(servers, options)])) if options else tags
     auto = [tag for tag in eligible if not (rx and re.search(rx, tag, re.I))] or eligible
+    if st.get("_axiom"):
+        last_resort = {server["tag"] for server in servers
+                       if (key := server_group(server)) and key[0] in AXIOM_LAST_RESORT}
+        auto = [tag for tag in auto if tag not in last_resort] or auto
     if options:
         available = set(auto)
         best = axiom_fastest([(key, tag) for key, tag in options if tag in available], st["latency"])
@@ -3480,12 +3526,12 @@ def ls_axiom(st, servers, menu, query):
         if previous[:1] != key[:1]:
             print(f"{axiom_flag(country)} {country}")
         if previous[:2] != key[:2]:
-            print(f"     {AXIOM_PROTOCOLS[protocol]}")
+            print(f"     {axiom_protocol_label(protocol)}")
         previous = key
         mark = "●" if selected == tag else "›" if selected == "auto" and best == tag else " "
         delay = latencies.get(tag, 0)
         detail = f" · {delay} мс" if isinstance(delay, int) and 0 < delay < 65000 else ""
-        print(f"{mark}   {index:>2}  {AXIOM_TRANSPORTS[transport]}{detail}")
+        print(f"{mark}   {index:>2}  {axiom_transport_label(protocol, transport)}{detail}")
     extras = [tag for tag in all_extras if not query or query.lower() in tag.lower()]
     if extras:
         print("Свои серверы")
@@ -3643,7 +3689,7 @@ def pick_axiom(options, extras=()):
     if len(protocols) > 1:
         print("Протокол:")
         for index, protocol in enumerate(protocols, 1):
-            print(f"{index:>3}  {AXIOM_PROTOCOLS[protocol]}")
+            print(f"{index:>3}  {axiom_protocol_label(protocol)}")
         protocol = numbered_choice(dict(enumerate(protocols, 1)))
         if protocol is None:
             return None
@@ -3654,7 +3700,7 @@ def pick_axiom(options, extras=()):
         return transports[0][1]
     print("Транспорт:")
     for index, (transport, _) in enumerate(transports, 1):
-        print(f"{index:>3}  {AXIOM_TRANSPORTS[transport]}")
+        print(f"{index:>3}  {axiom_transport_label(protocol, transport)}")
     return numbered_choice({index: tag for index, (_, tag) in enumerate(transports, 1)})
 
 

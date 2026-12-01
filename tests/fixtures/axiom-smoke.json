@@ -17,11 +17,27 @@
       "tls": {"enabled": true, "server_name": "fr.example"}
     },
     {
-      "tag": "Germany (x) [reality]",
+      "tag": "Germany (x) [custom]",
       "type": "socks",
       "server": "de.example",
       "server_port": 1080,
       "version": "5"
+    },
+    {
+      "tag": "IT.Italy.VLESS.TCP.VPN",
+      "type": "vless",
+      "server": "it.example",
+      "server_port": 443,
+      "uuid": "00000000-0000-4000-8000-000000000002",
+      "transport": {"type": "httpupgrade", "path": "/vpn"}
+    },
+    {
+      "tag": "SE.Sweden.VLESS.TCP.VPN",
+      "type": "vless",
+      "server": "se.example",
+      "server_port": 443,
+      "uuid": "00000000-0000-4000-8000-000000000003",
+      "transport": {"type": "xhttp", "path": "/vpn"}
     }
   ]
 }
