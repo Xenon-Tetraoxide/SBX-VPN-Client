@@ -273,6 +273,38 @@ def test_axiom_v2_countries_and_selection():
     assert sbx.axiom_chosen(app, [(key, tag)]) == tag
 
 
+def test_axiom_country_fallback_keeps_vpn_class():
+    other_tags = ['FR.France.VLESS.ws.Backup', 'FR.France.VLESS.ws.Proxy']
+    other = [(sbx.axiom_classify(tag), tag) for tag in other_tags]
+    assert sbx.axiom_country(other, 'France') is None
+    assert sbx.axiom_country(other, 'France Proxy') == 'France Proxy'
+    assert sbx.axiom_country(other, 'France Old Backup') == 'France Backup'
+    vpn_tag = 'FR.French Exit.VLESS.ws.VPN'
+    vpn = [(sbx.axiom_classify(vpn_tag), vpn_tag)]
+    assert sbx.axiom_country([*other, *vpn], 'France') == 'French Exit'
+    assert sbx.axiom_country(vpn, 'France Backup') is None
+    assert sbx.axiom_country(vpn, 'France Old Proxy') is None
+
+
+def test_follow_server_does_not_replace_current_v2_metadata():
+    tag = 'NL.Netherlands.Trojan.gRPC.VPN'
+    old = 'XX.Netherlands.TROJAN.GRPC.VPN'
+    current = {'tag': tag, 'source': 'fixture', 'outbound': outbound(tag)}
+    sbx.axiom_options([current])
+    assert sbx.follow_server(sbx.server_ref(current), old, [current]) == (tag, 'renamed')
+    assert sbx.axiom_flag('Netherlands') == '🇳🇱'
+    assert sbx.server_country({**current, 'tag': old}) is None
+    assert sbx.axiom_flag('Netherlands') == '🇳🇱'
+    assert sbx.axiom_protocol_label('trojan') == 'Trojan'
+    assert sbx.axiom_transport_label('trojan', 'grpc') == 'gRPC'
+
+
+def test_follow_v2_server_by_iso_without_registry():
+    tag = 'KG.East Exit.VLESS.ws.VPN'
+    current = {'tag': tag, 'source': 'fixture', 'outbound': outbound(tag)}
+    assert sbx.follow_server(None, 'KG.West Exit.VLESS.ws.VPN', [current]) == (tag, 'changed')
+
+
 def test_axiom_v2_menu_labels(monkeypatch, capsys):
     tags = ['KG.Kyrgyzstan.Trojan.gRPC.VPN.2', 'KG.Kyrgyzstan.Trojan.none.VPN', 'KG.Kyrgyzstan.ShadowTLS.none.VPN']
     servers = [{'tag': tag, 'source': 'fixture', 'outbound': outbound(tag)} for tag in tags]
@@ -341,13 +373,10 @@ def test_profile_largest_group_and_detour(monkeypatch, app_directory):
     assert json.loads(sbx.profile_file(app, app['profiles'][0]['id']).read_text())['outbounds'][1]['detour'] == 'chain'
 
 
-@pytest.mark.parametrize('unsupported_hop', [False, True])
-def test_app_profile_rejects_broken_detour(app_directory, unsupported_hop):
+def test_app_profile_rejects_broken_detour(app_directory):
     source = app_directory / 'profile.json'
     document = config(NETHERLANDS)
     document['outbounds'][0]['detour'] = 'chain'
-    if unsupported_hop:
-        document['outbounds'].append({**outbound('chain'), 'transport': {'type': 'xhttp'}})
     source.write_text(json.dumps(document))
     app = sbx.load_axiom_context()
     sbx.write_axiom_profile(app, local=source)
@@ -357,11 +386,58 @@ def test_app_profile_rejects_broken_detour(app_directory, unsupported_hop):
         sbx.all_servers(st)
 
 
-@pytest.mark.parametrize('transport', ['http', 'ws', 'quic', 'grpc', 'httpupgrade', ''])
+@pytest.mark.parametrize('transport', ['http', 'ws', 'quic', 'grpc', 'httpupgrade'])
 def test_sing_box_json_accepts_supported_transports(transport):
     entry = {'type': 'vless', 'transport': {'type': transport}}
     assert sbx.parse_subscription(json.dumps([{'tag': 'fixture', **entry}])) == (
         [('fixture', entry)], [], 'sing-box json')
+
+
+@pytest.mark.parametrize('transport', [None, {}])
+def test_sing_box_json_accepts_transport_without_type(transport):
+    entry = {'type': 'vless', 'transport': transport}
+    assert sbx.parse_subscription(json.dumps([entry])) == ([(None, entry)], [], 'sing-box json')
+
+
+@pytest.mark.parametrize('transport, diagnostic', [
+    ('xhttp', 'поле transport должно быть объектом'),
+    ({'type': ''}, 'тип транспорта должен быть непустой строкой'),
+    ({'type': None}, 'тип транспорта должен быть непустой строкой'),
+    ({'type': ['ws']}, 'тип транспорта должен быть непустой строкой'),
+    ({'type': 'other'}, 'транспорт other в sing-box не поддерживается'),
+])
+def test_sing_box_json_rejects_invalid_transport_without_tag(transport, diagnostic):
+    entry = {'type': 'vless', 'transport': transport}
+    assert sbx.parse_subscription(json.dumps([entry])) == ([], [f'vless: {diagnostic}'], 'sing-box json')
+
+
+def test_app_profile_keeps_chain_that_sbx_filters(app_directory):
+    source = app_directory / 'profile.json'
+    document = config(NETHERLANDS, FRANCE, TCP)
+    first, survivor, middle = document['outbounds']
+    first['detour'] = TCP
+    middle['detour'] = 'chain'
+    document['outbounds'].append({
+        'tag': 'chain', 'type': 'vless', 'server': 'chain.example', 'server_port': 443,
+        'uuid': '00000000-0000-4000-8000-000000000001', 'transport': {'type': 'xhttp', 'path': '/vpn'},
+    })
+    body = json.dumps(document)
+    source.write_text(body)
+    items, errors, fmt = sbx.parse_subscription(body)
+    assert [tag for tag, _ in items] == [survivor['tag']]
+    assert fmt == 'sing-box json'
+    assert errors == [
+        'chain: транспорт xhttp в sing-box не поддерживается',
+        f'{TCP}: detour ссылается на пропущенный узел chain',
+        f'{NETHERLANDS}: detour ссылается на пропущенный узел {TCP}',
+    ]
+    app = sbx.load_axiom_context()
+    sbx.write_axiom_profile(app, local=source)
+    profile = app['profiles'][0]
+    assert json.loads(sbx.profile_file(app, profile['id']).read_text(encoding='utf-8')) == document
+    st = state()
+    st['_axiom'] = app
+    assert [server['tag'] for server in sbx.all_servers(st)] == [FRANCE]
 
 
 def test_mixed_transport_profile_passes_sing_box_check(monkeypatch, app_directory):
@@ -376,6 +452,11 @@ def test_mixed_transport_profile_passes_sing_box_check(monkeypatch, app_director
     assert [entry['transport']['type'] for _, entry in items if 'transport' in entry] == ['ws', 'httpupgrade']
     app = sbx.load_axiom_context()
     sbx.write_axiom_profile(app, local=source)
+    profile = app['profiles'][0]
+    assert json.loads(sbx.profile_file(app, profile['id']).read_text(encoding='utf-8')) == json.loads(
+        source.read_text(encoding='utf-8'))
+    cached, _ = sbx.app_cache(app, profile)
+    assert [(server['name'], server['outbound']) for server in cached] == items
     st = state()
     st['_axiom'] = app
     servers = sbx.all_servers(st)

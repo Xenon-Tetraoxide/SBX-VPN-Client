@@ -970,7 +970,46 @@ def clean_outbound(o):
     return o
 
 
-def parse_subscription(text, *, preserve_detour=False):
+def filter_singbox_outbounds(outbounds, errors):
+    supported, dropped, dependents = [], set(), {}
+    pending = deque()
+    for outbound in outbounds:
+        tag, transport = outbound.get("tag"), outbound.get("transport")
+        problem = None
+        if transport is not None and not isinstance(transport, dict):
+            problem = "поле transport должно быть объектом"
+        elif isinstance(transport, dict) and "type" in transport:
+            tr_type = transport["type"]
+            if not isinstance(tr_type, str) or not tr_type:
+                problem = "тип транспорта должен быть непустой строкой"
+            elif tr_type not in SUPPORTED_SINGBOX_TRANSPORTS:
+                problem = f"транспорт {tr_type} в sing-box не поддерживается"
+        if problem:
+            errors.append(f"{tag or outbound.get('type') or 'outbound'}: {problem}")
+            if isinstance(tag, str) and tag and tag not in dropped:
+                dropped.add(tag)
+                pending.append(tag)
+            continue
+        detour = outbound.get("detour")
+        if not isinstance(detour, str):
+            detour = None
+        if detour:
+            dependents.setdefault(detour, []).append(outbound)
+        supported.append((outbound, detour))
+
+    # Отсев идёт от неподдерживаемого звена ко всем зависимым, независимо от порядка в подписке.
+    while pending:
+        detour = pending.popleft()
+        for outbound in dependents.get(detour, ()):
+            tag = outbound.get("tag")
+            errors.append(f"{tag or outbound.get('type') or 'outbound'}: detour ссылается на пропущенный узел {detour}")
+            if isinstance(tag, str) and tag and tag not in dropped:
+                dropped.add(tag)
+                pending.append(tag)
+    return [outbound for outbound, detour in supported if detour not in dropped]
+
+
+def parse_subscription(text, *, preserve_detour=False, singbox_only=True):
     """-> (список (имя, outbound), список ошибок, формат)"""
     items, errors = [], []
     s = text.strip()
@@ -980,18 +1019,14 @@ def parse_subscription(text, *, preserve_detour=False):
             obs = j.get("outbounds", []) if isinstance(j, dict) else j
             if not isinstance(obs, list):
                 return items, ["outbounds не является списком"], "sing-box json"
+            obs = [o for o in obs if isinstance(o, dict) and o.get("type") in PROXY_TYPES]
+            if singbox_only:
+                obs = filter_singbox_outbounds(obs, errors)
             for o in obs:
-                if isinstance(o, dict) and o.get("type") in PROXY_TYPES:
-                    tag = o.get("tag")
-                    transport = o.get("transport")
-                    if isinstance(transport, dict) and (tr_type := transport.get("type")):
-                        if not isinstance(tr_type, str) or tr_type not in SUPPORTED_SINGBOX_TRANSPORTS:
-                            errors.append(f"{tag}: транспорт {tr_type} в sing-box не поддерживается")
-                            continue
-                    outbound = clean_outbound(o)
-                    if preserve_detour and isinstance(o.get("detour"), str) and o["detour"]:
-                        outbound["detour"] = o["detour"]
-                    items.append((tag, outbound))
+                outbound = clean_outbound(o)
+                if preserve_detour and isinstance(o.get("detour"), str) and o["detour"]:
+                    outbound["detour"] = o["detour"]
+                items.append((o.get("tag"), outbound))
             return items, errors, "sing-box json"
         except json.JSONDecodeError:
             pass
@@ -1067,8 +1102,8 @@ def fetch_sub(st, sub):
     return servers, errors, stubs, meta
 
 
-def subscription_servers(body, *, app=False):
-    items, errors, fmt = parse_subscription(body, preserve_detour=app)
+def subscription_servers(body, *, app=False, singbox_only=True):
+    items, errors, fmt = parse_subscription(body, preserve_detour=app, singbox_only=singbox_only)
     servers, stubs = [], 0
     for name, o in items:
         if is_stub(o):
@@ -1502,7 +1537,7 @@ def axiom_profile_metadata(url, headers, override, existing_override=None):
 
 
 def app_profile_content(body):
-    servers, errors, _, fmt = subscription_servers(body, app=True)
+    servers, errors, _, fmt = subscription_servers(body, app=True, singbox_only=False)
     if not servers:
         raise ValueError(f"в профиле нет поддерживаемых серверов ({fmt})")
     if errors:
@@ -1779,14 +1814,24 @@ COUNTRY_NAMES = {
 }
 
 
-def country_code(name):
-    """Страна в названии сервера -> код ISO или None. Так же считает приложение AxiOm (ServerOption.countryCode).
+def axiom_v2_fields(display):
+    if match := AXIOM_TAG_V2.fullmatch(display.strip()):
+        fields = tuple(field.strip() for field in match.groups()[:5])
+        if all(fields):
+            return fields
+    return None
+
+
+def country_code(name, *, display=None):
+    """Страна в названии сервера -> код ISO или None.
 
     Сначала ISO из тега v2, затем флаг-эмодзи и название (английское или русское):
     «🇺🇸 USA dev», «USA», «United States» и «США» — одна страна.
     """
+    if display is not None and (fields := axiom_v2_fields(display)):
+        return None if fields[0] == "XX" else fields[0]
     if name in _AXIOM_V2_COUNTRIES:
-        return _AXIOM_V2_COUNTRIES[name]
+        return _AXIOM_V2_COUNTRIES[name][0]
     flag = [ord(ch) - 0x1F1E6 for ch in name if 0x1F1E6 <= ord(ch) <= 0x1F1FF]
     if len(flag) >= 2:
         return chr(65 + flag[0]) + chr(65 + flag[1])
@@ -1801,27 +1846,34 @@ def country_code(name):
 
 
 def axiom_country(options, country):
-    """Страна выбора -> страна из меню: та же строка, иначе страна с тем же кодом (первая по порядку меню)."""
+    """Страна выбора -> та же строка или первый пункт того же класса с тем же кодом."""
     countries = list(dict.fromkeys(key[0] for key, _ in axiom_sorted(options)))
     if country in countries:
         return country
     code = country_code(country)
-    return next((name for name in countries if code and country_code(name) == code), None)
+    if not code:
+        return None
+    old_type = _AXIOM_V2_COUNTRIES.get(country, (None, None))[1]
+    # После перезапуска прежнего ключа из настроек может уже не быть в подписке.
+    was_non_vpn = old_type != "VPN" if old_type else country.endswith((" Proxy", " Backup"))
+    for name in countries:
+        non_vpn = _AXIOM_V2_COUNTRIES.get(name, (None, "VPN"))[1] != "VPN"
+        if non_vpn == was_non_vpn and country_code(name) == code:
+            return name
+    return None
 
 
 def axiom_classify(display, *, remember_v2=True):
-    display = display.strip()
-    if match := AXIOM_TAG_V2.fullmatch(display):
-        iso, name, proto, transport, typ = (field.strip() for field in match.groups()[:5])
-        if name and proto and transport and typ:
-            country = name if typ == "VPN" else f"{name} {typ}"
-            protocol, mode = proto.lower(), transport.lower()
-            if remember_v2:
-                _AXIOM_V2_COUNTRIES[country] = None if iso == "XX" else iso
-                _AXIOM_V2_PROTOCOLS[protocol] = proto
-                _AXIOM_V2_TRANSPORTS[mode] = transport
-            return country, protocol, mode
-    match = AXIOM_TAG.fullmatch(display)
+    if fields := axiom_v2_fields(display):
+        iso, name, proto, transport, typ = fields
+        country = name if typ == "VPN" else f"{name} {typ}"
+        protocol, mode = proto.lower(), transport.lower()
+        if remember_v2:
+            _AXIOM_V2_COUNTRIES[country] = (None if iso == "XX" else iso, typ)
+            _AXIOM_V2_PROTOCOLS[protocol] = proto
+            _AXIOM_V2_TRANSPORTS[mode] = transport
+        return country, protocol, mode
+    match = AXIOM_TAG.fullmatch(display.strip())
     if match and (country := match[1].strip()) and (tokens := AXIOM_TOKENS.get(match[2].lower())):
         return country, *tokens
     return None
@@ -2372,8 +2424,8 @@ def server_group(server):
 
 def server_country(server):
     display = server.get("display", server["tag"])
-    group = axiom_classify(display)
-    return country_code(group[0] if group else display)
+    group = axiom_classify(display, remember_v2=False)
+    return country_code(group[0] if group else display, display=display)
 
 
 def follow_server(ref, old_tag, servers):
@@ -2385,7 +2437,7 @@ def follow_server(ref, old_tag, servers):
     ref = ref if isinstance(ref, dict) else {}
     same_source = [s for s in servers if ref.get("source") and s["source"] == ref["source"]]
     refs = {s["tag"]: server_ref(s) for s in servers}
-    group = axiom_classify(old_tag)
+    group = axiom_classify(old_tag, remember_v2=False)
     if ref.get("key"):
         # подписку могли и пересоздать под другим именем — тогда ищем по всем
         same = [s for s in same_source if refs[s["tag"]]["key"] == ref["key"]] or \
@@ -2398,7 +2450,7 @@ def follow_server(ref, old_tag, servers):
         routed = [s for s in (same_source or servers) if refs[s["tag"]]["route"] == ref["route"]]
         if len(routed) == 1:
             return routed[0]["tag"], "changed"
-    code = country_code(group[0] if group else old_tag)
+    code = country_code(group[0] if group else old_tag, display=old_tag)
     if not code:
         return None, "lost"
     for pool in (same_source, servers):
