@@ -178,6 +178,7 @@ DEFAULT_STATE = {
         "proxy_domains": [],        # домены (с поддоменами) — всегда через VPN, даже при route ru
         "direct_domains": [],       # домены (с поддоменами) — всегда напрямую
         "via_rules": [],            # [{to, items}] — домены/geosite через конкретный сервер или группу
+        "reverse_mapping": True,    # домен по IP из ответа DNS: правила по доменам и без TLS/HTTP (RTMP и т.п.)
         "dns_remote": "https://1.1.1.1/dns-query",
         "dns_direct": "77.88.8.8",
         "auto_exclude": "",         # regex: какие серверы не брать в auto
@@ -2654,6 +2655,8 @@ def build_config(st, servers, *, tun=None, api_port=None, mixed_port=None, probe
         "rules": [],
         "final": "dns-remote",
         "strategy": "ipv4_only",
+        # sniff узнаёт домен только из TLS/HTTP/QUIC; RTMP, голос игр и прочее шли бы мимо правил по доменам
+        **({"reverse_mapping": True} if cfg_s.get("reverse_mapping", True) else {}),
     }
     rules = [
         {"action": "sniff"},
@@ -4490,6 +4493,10 @@ def cmd_set(st, a):
             val = DEFAULT_STATE["settings"][a.key]
         else:
             val = split_items(a.key, [a.value])
+    elif isinstance(cur, bool):
+        if a.value.lower() not in ("true", "false", "on", "off", "1", "0", "yes", "no"):
+            die(f"{a.key} — да/нет: true или false")
+        val = a.value.lower() in ("true", "on", "1", "yes")
     elif isinstance(cur, int):
         val = int(a.value)
     else:
