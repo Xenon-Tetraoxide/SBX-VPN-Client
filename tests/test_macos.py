@@ -6,6 +6,8 @@ import subprocess
 from contextlib import closing
 from pathlib import Path
 
+import sys
+
 import pytest
 
 import sbx
@@ -15,6 +17,7 @@ def test_macos_paths_and_identity(monkeypatch, tmp_path):
     support = tmp_path / 'Library/Application Support/AxiOm/cli'
     assert sbx.platform_paths(tmp_path, {}, False, True, True) == (support, support / 'work', None)
     assert sbx.platform_paths(tmp_path, {}, False, False, True)[0] == tmp_path / '.config/sbx'
+    monkeypatch.setattr(sbx, 'IS_WIN', False)   # ветки по ОС: Windows проверяется раньше macOS
     monkeypatch.setattr(sbx, 'IS_MAC', True)
     ioreg = '+-o J314sAP  <class IOPlatformExpertDevice>\n    "IOPlatformUUID" = "0A1B2C3D-0000-1111-2222-333344445555"\n'
     monkeypatch.setattr(sbx, 'run', lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, ioreg, ''))
@@ -34,6 +37,8 @@ def test_macos_paths_and_identity(monkeypatch, tmp_path):
     assert seen == ['AxiOm/5.0.0 v2 (macos) like ClashMeta v2ray sing-box']
 
 
+# Замки настроек на macOS — fcntl, которого нет на Windows: этот путь проверяют Linux и macOS.
+@pytest.mark.skipif(sys.platform == 'win32', reason='fcntl нет на Windows')
 def test_macos_app_data_and_user_defaults(monkeypatch, tmp_path):
     monkeypatch.setattr(sbx, 'IS_MAC', True)
     monkeypatch.delenv('SBX_AXIOM_HOME', raising=False)

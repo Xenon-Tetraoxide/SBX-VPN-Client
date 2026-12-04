@@ -2,6 +2,7 @@
 import json
 import pathlib
 import sqlite3
+import sys
 import threading
 import uuid
 from contextlib import closing
@@ -138,6 +139,8 @@ def axiom_cli(monkeypatch, tmp_path, service_dir):
     monkeypatch.setattr(sbx, 'SERVICE_POLL', 0.01)
     monkeypatch.setattr(sbx, 'interactive', lambda: False)
     monkeypatch.setattr(sbx, 'other_brand_active', lambda: None)
+    # На Windows прежний движок ищется задачами планировщика (schtasks) — здесь их нет.
+    monkeypatch.setattr(sbx, 'task_listed', lambda name: False)
 
     def no_commands(cmd, check=True, **kw):
         pytest.fail(f'в режиме службы внешние команды не нужны: {cmd}')
@@ -343,6 +346,7 @@ def test_engine_commands_do_not_touch_system(axiom_cli, app, fake, capsys):
     assert calls(fake) == []
 
 
+@pytest.mark.skipif(sys.platform == 'win32', reason='юниты systemd; на Windows прежний движок — задачи')
 def test_uninstall_removes_legacy_units(monkeypatch, axiom_cli, tmp_path, fake, capsys):
     (tmp_path / 'systemd').mkdir()
     (tmp_path / 'systemd' / 'axiom.service').write_text('[Unit]\n')
