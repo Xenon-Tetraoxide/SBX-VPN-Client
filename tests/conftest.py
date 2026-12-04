@@ -2,6 +2,8 @@ import pytest
 
 import sbx
 
+REAL_SERVICE_OPEN = sbx.service_open
+
 
 @pytest.fixture(autouse=True)
 def no_network(monkeypatch):
@@ -9,6 +11,7 @@ def no_network(monkeypatch):
         pytest.fail('Тест пытался выйти в сеть без подстановки urlopen')
 
     monkeypatch.setattr(sbx.urllib.request, 'urlopen', blocked)
+    monkeypatch.setattr(sbx, 'service_open', blocked)   # HTTP службы AxiOm — только через фикстуру поддельной службы
     monkeypatch.setenv('SBX_NO_UPDATE_CHECK', '1')
 
 
@@ -27,3 +30,4 @@ def isolated_identity(monkeypatch, tmp_path_factory):
     monkeypatch.setattr(sbx, 'NO_ELEVATE', False)
     monkeypatch.setattr(sbx, 'PARENT_INTERACTIVE', False)
     monkeypatch.setattr(sbx, 'IS_MAC', False)       # поведение не зависит от ОС, на которой идут тесты
+    monkeypatch.setenv('SBX_AXIOM_SERVICE_DIR', str(root / 'no-axiom-service'))   # настоящая служба не видна

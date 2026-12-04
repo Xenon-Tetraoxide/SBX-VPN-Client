@@ -282,7 +282,7 @@ def save_state(st):
     if not IS_WIN:
         os.chmod(CONF_DIR, 0o700)
     write_private(STATE_FILE, json.dumps({key: value for key, value in st.items()
-                                        if key not in {"_axiom", "_reload_windows"}},
+                                        if key not in {"_axiom", "_reload_windows", "_service"}},
                                        ensure_ascii=False, indent=2))
 
 
@@ -373,6 +373,10 @@ def unit_prop(prop):
 
 
 def is_active(st):
+    if svc := st.get("_service"):
+        return service_on(svc.status())
+    if IS_MAC:
+        return False
     if IS_WIN:
         return task_running() and api_up(st)
     return unit_prop("ActiveState") == "active"
@@ -680,7 +684,7 @@ def cmd_self_update(st, a):
 
 # Останавливают, снимают с автозапуска и удаляют службу: работают и при испорченном каталоге приложения AxiOm
 SERVICE_ONLY_COMMANDS = {"down", "disconnect", "uninstall", "disable"}
-NO_NOTICE_COMMANDS = {"self-update", "core", "up", "down", "disconnect", "restart", "connect", "status",
+NO_NOTICE_COMMANDS = {"self-update", "core", "up", "down", "disconnect", "restart", "connect", "status", "killswitch",
                       "install", "uninstall", "enable", "disable"}
 
 
@@ -1756,6 +1760,8 @@ def wanted_rulesets(st):
 
 def update_rulesets(st, quiet=False, force=False, only=None):
     """Скачать устаревшие (старше 7 дней) rule-set'ы. -> список тегов, которые не скачались."""
+    if not own_engine(st):
+        return []     # правила маршрутизации у службы AxiOm свои
     RULESET_DIR.mkdir(parents=True, exist_ok=True)
     failed = []
     for tag, url in wanted_rulesets(st).items():
@@ -2821,6 +2827,11 @@ def check_config(path):
 def apply(st, reload=True, quiet=False):
     """Собрать конфиг, проверить, записать; если движок работает — перечитать (SIGHUP)."""
     servers = all_servers(st)
+    if not own_engine(st):
+        # служба AxiOm собирает конфиг сама из профиля приложения; здесь только сверка выбора
+        if servers and reconcile_selection(st, servers):
+            save_selection(st)
+        return False
     if not servers:
         die("серверов нет: добавьте подписку (sbx sub add) или сервер (sbx add)")
     if reconcile_selection(st, servers):     # подписка могла переименовать или убрать выбранный сервер
@@ -2873,6 +2884,8 @@ def api(st, method, path, body=None, port=None, timeout=10):
 
 
 def api_up(st, port=None):
+    if port is None and not own_engine(st):
+        return False    # clash API своего движка нет: VPN держит служба AxiOm
     try:
         api(st, "GET", "/version", port=port, timeout=2)
         return True
@@ -2881,6 +2894,9 @@ def api_up(st, port=None):
 
 
 def current_node(st):
+    if svc := st.get("_service"):
+        status = svc.status()
+        return (status.get("now") or status.get("selected") or None) if service_on(status) else None
     try:
         proxy = api(st, "GET", "/proxies/proxy")
         now = proxy.get("now")
@@ -2889,6 +2905,210 @@ def current_node(st):
         return now
     except (urllib.error.URLError, OSError, ValueError):
         return None
+
+
+# ─── служба ядра AxiOm (axiom-service) ────────────────────────────────────────
+#
+# Одно ядро на ПК — системная служба от root/SYSTEM; приложение и CLI — её клиенты (контракт CORE_SERVICE.md).
+# CLI находит её по <каталог службы>/service.json (читают все) и ходит в HTTP/JSON API на 127.0.0.1 с секретом
+# из <каталог службы>/client.secret (читает только владелец службы). Своего sing-box, юнитов, задач и замков
+# cli-sync в этом режиме нет.
+
+SERVICE_HTTP_PORT = 23091
+SERVICE_TIMEOUT = 15.0
+SERVICE_READY_TIMEOUT = 30.0     # сколько ждать state=started после /v1/start
+SERVICE_STOP_TIMEOUT = 15.0
+SERVICE_POLL = 0.25
+SERVICE_AUTO_TAG = "lowest"      # urltest ядра AxiOm (OutboundURLTestTag) в группе select
+SERVICE_DELAY_FAIL = 65000       # ядро: 0 — не проверялся, от 65000 — недоступен
+SERVICE_RUNNING = {"starting", "started"}
+SERVICE_MODES = {"tun": "TUN (весь трафик)", "system-proxy": "системный прокси", "proxy": "только прокси"}
+SERVICE_NAMES = {"win32": "AxiOmService", "darwin": "app.axiom.vpn.service"}
+NO_SERVICE_MESSAGE = ("на macOS VPN включает служба AxiOm, а она не найдена: установите приложение AxiOm и запустите "
+                      "его — служба ставится при первом запуске (пароль администратора)")
+
+
+class ServiceError(OSError):
+    """Служба AxiOm не ответила или отказала."""
+
+
+class ServiceAccessError(ServiceError):
+    """Служба есть, но секрет не читается или не принят: CLI запущен не владельцем службы."""
+
+
+def service_dir(env=None, platform_name=None):
+    env = os.environ if env is None else env
+    platform_name = sys.platform if platform_name is None else platform_name
+    if override := env.get("SBX_AXIOM_SERVICE_DIR"):
+        return Path(override)
+    if platform_name == "win32":
+        return Path(env.get("ProgramData") or env.get("PROGRAMDATA") or r"C:\ProgramData") / "AxiOm" / "service"
+    if platform_name == "darwin":
+        return Path("/Library/Application Support/AxiOm/service")
+    return Path("/var/lib/axiom-service")
+
+
+def service_start_hint():
+    if IS_WIN:
+        return f"sc start {SERVICE_NAMES['win32']} (от администратора) или переустановите приложение AxiOm"
+    if IS_MAC:
+        return f"sudo launchctl kickstart -k system/{SERVICE_NAMES['darwin']} или откройте приложение AxiOm"
+    return "sudo systemctl start axiom-service или переустановите пакет AxiOm"
+
+
+def service_open(request, timeout):
+    """HTTP к службе на 127.0.0.1: мимо прокси из окружения (тесты подменяют эту функцию)."""
+    return urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=timeout)
+
+
+class AxiomService:
+    def __init__(self, directory, info, error=None):
+        self.directory, self.info, self.error = Path(directory), info if isinstance(info, dict) else {}, error
+        port = self.info.get("http_port")
+        self.port = port if is_int(port) and 0 < port < 65536 else SERVICE_HTTP_PORT
+        secret = self.info.get("secret_file")
+        secret = Path(secret) if isinstance(secret, str) and secret else Path("client.secret")
+        self.secret_path = secret if secret.is_absolute() else self.directory / secret
+        self._secret = None
+
+    @property
+    def version(self):
+        version = self.info.get("version")
+        return version if isinstance(version, str) else "?"
+
+    @property
+    def log_file(self):
+        log = self.info.get("log_file")
+        if isinstance(log, str) and log:
+            return Path(log)
+        work = self.info.get("working_dir")
+        return Path(work if isinstance(work, str) and work else self.directory) / "data" / "box.log"
+
+    def access_error(self, reason):
+        owner = self.info.get("owner")
+        who = f" ({owner})" if isinstance(owner, str) and owner else ""
+        return ServiceAccessError(f"нет доступа к службе AxiOm: {reason}; CLI запущен не владельцем службы{who}. "
+                                  f"Запустите его от пользователя, для которого установлено приложение AxiOm, "
+                                  f"или переустановите службу из приложения")
+
+    def secret(self, fresh=False):
+        if self.error:
+            raise self.error
+        if self._secret is None or fresh:
+            try:
+                text = self.secret_path.read_text(encoding="ascii").strip()
+            except FileNotFoundError:
+                raise ServiceError(f"служба AxiOm не запущена (нет {self.secret_path}): {service_start_hint()}")
+            except PermissionError:
+                raise self.access_error(f"секрет {self.secret_path} не читается")
+            except (OSError, UnicodeError) as e:
+                raise ServiceError(f"секрет службы AxiOm не прочитан ({self.secret_path}): {e}")
+            if not re.fullmatch(r"[0-9A-Fa-f]{16,256}", text):
+                raise ServiceError(f"секрет службы AxiOm повреждён: {self.secret_path}")
+            self._secret = text
+        return self._secret
+
+    def call(self, method, path, body=None, timeout=SERVICE_TIMEOUT):
+        """Запрос к API службы -> разобранный JSON или None. 401 — секрет перечитывается один раз
+        (служба создаёт новый при каждом запуске)."""
+        secret = self.secret()
+        for attempt in range(2):
+            request = urllib.request.Request(
+                f"http://127.0.0.1:{self.port}{path}", method=method,
+                data=json.dumps(body).encode() if body is not None else (b"" if method == "POST" else None),
+                headers={"Authorization": f"Bearer {secret}", "Content-Type": "application/json",
+                         "User-Agent": f"axiom-cli/{__version__}"})
+            try:
+                with service_open(request, timeout) as response:
+                    data = response.read()
+            except urllib.error.HTTPError as e:
+                try:
+                    detail = json.loads(e.read() or b"{}").get("error")
+                except (ValueError, AttributeError, OSError):
+                    detail = None
+                if e.code == 401:
+                    if attempt == 0 and (fresh := self.secret(fresh=True)) != secret:
+                        secret = fresh
+                        continue
+                    raise self.access_error("служба не приняла секрет (HTTP 401)")
+                raise ServiceError(f"служба AxiOm: {detail or e.reason} (HTTP {e.code}, {method} {path})")
+            except urllib.error.URLError as e:
+                raise ServiceError(f"служба AxiOm не отвечает на 127.0.0.1:{self.port} ({e.reason}): "
+                                   f"{service_start_hint()}")
+            except (OSError, TimeoutError) as e:
+                raise ServiceError(f"служба AxiOm не отвечает на 127.0.0.1:{self.port} ({e})")
+            if not data.strip():
+                return None
+            try:
+                return json.loads(data)
+            except ValueError:
+                raise ServiceError(f"служба AxiOm вернула не JSON на {method} {path}")
+        raise AssertionError("unreachable")
+
+    def status(self):
+        status = self.call("GET", "/v1/status")
+        if not isinstance(status, dict) or not isinstance(status.get("state"), str):
+            raise ServiceError("служба AxiOm вернула непонятное состояние (/v1/status)")
+        return status
+
+    def start(self, config_path=None, config_name=None):
+        body = {}
+        if config_path:
+            body["config_path"] = str(config_path)
+        if config_name:
+            body["config_name"] = config_name
+        return self.call("POST", "/v1/start", body)
+
+    def stop(self):
+        return self.call("POST", "/v1/stop", {})
+
+    def select(self, tag):
+        return self.call("POST", "/v1/select", {"tag": tag})
+
+    def killswitch(self, enable):
+        return self.call("POST", "/v1/killswitch", {"enable": bool(enable)})
+
+    def urltest(self, tag=None):
+        return self.call("POST", "/v1/urltest", {"tag": tag} if tag else {}, timeout=60)
+
+    def outbounds(self):
+        items = self.call("GET", "/v1/outbounds")
+        if isinstance(items, dict):     # {"outbounds": [...]} — тоже принимаем
+            items = items.get("outbounds")
+        return [item for item in items or [] if isinstance(item, dict) and isinstance(item.get("tag"), str)]
+
+
+def locate_service(directory=None):
+    """Служба AxiOm по service.json -> AxiomService, или None, если она не установлена.
+
+    Битый или нечитаемый service.json — служба есть, но недоступна: ошибка всплывёт при первом обращении.
+    """
+    directory = service_dir() if directory is None else Path(directory)
+    path = directory / "service.json"
+    try:
+        info = json.loads(path.read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        return None
+    except NotADirectoryError:
+        return None
+    except PermissionError:
+        service = AxiomService(directory, {})
+        service.error = service.access_error(f"{path} не читается")
+        return service
+    except (OSError, ValueError) as e:
+        return AxiomService(directory, {}, ServiceError(f"служба AxiOm: {path} не прочитан ({e})"))
+    if not isinstance(info, dict) or not is_v1(info.get("v")):
+        return AxiomService(directory, {}, ServiceError(f"служба AxiOm: {path} неизвестного формата (нужно v=1)"))
+    return AxiomService(directory, info)
+
+
+def service_on(status):
+    return status.get("state") in SERVICE_RUNNING
+
+
+def own_engine(st):
+    """Свой sing-box (конфиг, юниты, задачи) — только без службы AxiOm и не в macOS."""
+    return not st.get("_service") and not IS_MAC
 
 
 # ─── systemd ──────────────────────────────────────────────────────────────────
@@ -2989,6 +3209,8 @@ def sudo_write(path, text):
 
 
 def install_units(st, quiet=False):
+    if not own_engine(st):
+        return False
     if IS_WIN:
         return install_windows_tasks(st, quiet)
     svc, tmr = timer_units()
@@ -3545,6 +3767,8 @@ def cmd_ls(st, a):
 
 
 def cmd_use(st, a):
+    if svc := st.get("_service"):
+        return service_use(st, svc, a)
     triple = None
     app = st.get("_axiom")
     sync = sync_dir() if app and app.get("root") else None
@@ -3617,7 +3841,9 @@ def ls_axiom(st, servers, menu, query):
     ordered, all_extras = menu
     options = ordered
     latencies = dict(st["latency"])
-    if is_active(st):
+    if svc := st.get("_service"):
+        latencies.update(service_latencies(st, svc, servers))
+    elif is_active(st):
         try:
             proxies = api(st, "GET", "/proxies")["proxies"]
             for _, tag in options:
@@ -3713,6 +3939,8 @@ class Prober:
 
 
 def cmd_test(st, a):
+    if svc := st.get("_service"):
+        return service_test(st, svc, a)
     servers = numbered_servers(st, all_servers(st))
     indices = {s["tag"]: i for i, s in enumerate(servers, 1)}
     if a.filter:
@@ -3834,7 +4062,7 @@ def cmd_pick(st, a):
             if choice is not None:
                 cmd_use(st, argparse.Namespace(server=choice))
             return choice
-    if curses is None or not interactive() or not os.environ.get("TERM") and not IS_WIN:
+    if curses is None or not own_engine(st) or not interactive() or not os.environ.get("TERM") and not IS_WIN:
         options = {0: "auto", **{index: server["tag"] for index, server in enumerate(servers, 1)}}
         for index, tag in options.items():
             print(f"{index:>4}  {tag}")
@@ -4207,6 +4435,8 @@ def coordinated_start(st, sync, mine, action, *, wait_ready):
 
 
 def cmd_up(st, a):
+    if svc := st.get("_service"):
+        return service_up(st, svc, a)
     sync = sync_dir()
     mine = intent_for(sync, a, "on")
     if intent_cancelled(sync, mine):
@@ -4236,6 +4466,8 @@ def cmd_up(st, a):
 
 
 def cmd_down(st, a):
+    if svc := st.get("_service"):
+        return service_down(st, svc, a)
     sync = sync_dir()
     if getattr(a, "intent", None):        # OFF уже записан вызвавшей стороной (приложение, родитель до UAC)
         mine = parse_intent_arg(a.intent)
@@ -4266,6 +4498,8 @@ def cmd_down(st, a):
 
 
 def cmd_restart(st, a):
+    if svc := st.get("_service"):
+        return service_restart(st, svc, a)
     force = getattr(a, "force", False)
     sync = sync_dir()
     mine = intent_for(sync, a, "on") if BASE == "axiom" else None
@@ -4350,6 +4584,12 @@ def status_info(st):
 
 
 def cmd_status(st, a):
+    if svc := st.get("_service"):
+        if getattr(a, "json", False):
+            print(json.dumps(service_status_info(st, svc), ensure_ascii=False))
+        else:
+            show_service_status(st, svc)
+        return
     if getattr(a, "json", False):
         print(json.dumps(status_info(st), ensure_ascii=False))
         return
@@ -4357,6 +4597,8 @@ def cmd_status(st, a):
 
 
 def cmd_ip(st, a):
+    if svc := st.get("_service"):
+        return service_ip(st, svc, a)
     proxy = urllib.request.ProxyHandler({p: f"http://127.0.0.1:{st['settings']['mixed_port']}"
                                          for p in ("http", "https")})
     opener = urllib.request.build_opener(proxy)
@@ -4368,25 +4610,35 @@ def cmd_ip(st, a):
         die(f"через прокси не получилось: {e}")
 
 
+def tail_file(path, lines, follow, alternative=None):
+    """Хвост журнала (и -f); alternative — путь, который предпочтителен, если появится."""
+    while follow and not path.exists():
+        time.sleep(0.5)
+        if alternative is not None and alternative.exists():
+            path = alternative
+    if not path.exists():
+        print(f"журнала пока нет: {path}")
+        return
+    try:
+        stream = path.open(encoding="utf-8", errors="replace")
+    except PermissionError:
+        die(f"журнал {path} не читается: нет прав")
+    with stream:
+        for line in deque(stream, maxlen=max(0, lines)):
+            print(line, end="", flush=follow)
+        while follow:
+            if line := stream.readline():
+                print(line, end="", flush=True)
+            else:
+                time.sleep(0.5)
+
+
 def cmd_log(st, a):
+    if svc := st.get("_service"):
+        return service_log(st, svc, a)
     if IS_WIN:
-        service_log = protected_runtime() / "sing-box.log"
-        path = service_log if service_log.exists() else LOG_FILE
-        while a.follow and not path.exists():
-            time.sleep(0.5)
-            if service_log.exists():
-                path = service_log
-        if not path.exists():
-            print(f"журнала пока нет: {path}")
-            return
-        with path.open(encoding="utf-8", errors="replace") as stream:
-            for line in deque(stream, maxlen=max(0, a.lines)):
-                print(line, end="", flush=a.follow)
-            while a.follow:
-                if line := stream.readline():
-                    print(line, end="", flush=True)
-                else:
-                    time.sleep(0.5)
+        task_log = protected_runtime() / "sing-box.log"
+        tail_file(task_log if task_log.exists() else LOG_FILE, a.lines, a.follow, task_log)
         return
     cmd = ["journalctl", "-u", UNIT, "-n", str(a.lines), "--no-pager"] + (["-f"] if a.follow else [])
     if getattr(a, "replace", True):
@@ -4396,6 +4648,8 @@ def cmd_log(st, a):
 
 
 def cmd_enable(st, a):
+    if svc := st.get("_service"):
+        return service_install(st, svc, a, "enable")
     was_running = service_running(st)
     if was_running:
         refuse_other_brand(st, False)
@@ -4415,6 +4669,8 @@ def cmd_enable(st, a):
 
 
 def cmd_disable(st, a):
+    if svc := st.get("_service"):
+        return service_install(st, svc, a, "disable")
     if not require_windows_admin():
         return
     if IS_WIN:
@@ -4518,6 +4774,8 @@ def commit_settings(st, changed):
 
 def cmd_set(st, a):
     s = st["settings"]
+    if st.get("_service") and a.key and (a.value is not None or a.add or a.rm):
+        warn("в режиме службы AxiOm на VPN действуют настройки приложения; здесь — только для подписок CLI")
     if not a.key:
         for k, v in s.items():
             if k != "api_secret":
@@ -4663,6 +4921,8 @@ def restart_if_was_running(st, was_running):
 
 
 def cmd_install(st, a):
+    if svc := st.get("_service"):
+        return service_install(st, svc, a, "install")
     was_running = service_running(st)
     if was_running:
         refuse_other_brand(st, getattr(a, "force", False))   # перезапуск запустит движок с новым режимом
@@ -4673,6 +4933,13 @@ def cmd_install(st, a):
 
 
 def cmd_uninstall(st, a):
+    if svc := st.get("_service"):
+        return service_uninstall(st, svc, a)
+    uninstall_own_engine(st)
+
+
+def uninstall_own_engine(st):
+    """Снять свои юниты/задачи (и правило polkit AxiOm); в режиме службы — оставшиеся от прежних версий CLI."""
     if not require_windows_admin():
         return
     failures = []
@@ -4804,6 +5071,8 @@ def cmd_import(st, a):
 
 
 def cmd_connect(st, a):
+    if svc := st.get("_service"):
+        return service_connect(st, svc, a)
     force = getattr(a, "force", False)
     refuse_other_brand(st, force)   # раньше выбора: отказ не должен менять сохранённый выбор
     sync = sync_dir()
@@ -4817,6 +5086,365 @@ def cmd_connect(st, a):
     elif interactive() and cmd_pick(st, a) is None:
         return
     cmd_up(st, argparse.Namespace(force=force, intent_state=mine))
+
+
+# ─── команды в режиме службы AxiOm ────────────────────────────────────────────
+
+def active_app_profile(st):
+    app = st.get("_axiom") or {}
+    profiles = app.get("profiles") or []
+    return app if app.get("root") else None, next((row for row in profiles if row.get("active")),
+                                                   profiles[0] if profiles else None)
+
+
+def service_profile(st):
+    """Что запускать службе -> (config_path, config_name); (None, None) — повтор её последнего запуска.
+
+    Активный профиль приложения (<данные приложения>/configs/<id>.json); нет приложения, но есть свои серверы CLI —
+    их outbound'ы в <каталог CLI>/service-profile.json (каталог в домашнем, служба такие пути принимает).
+    """
+    app, row = active_app_profile(st)
+    if app and row:
+        path = profile_file(app, row["id"]).absolute()
+        if path.is_file():
+            return str(path), row["name"]
+        warn(f"конфиг активного профиля приложения не найден: {path}")
+    if app is None:
+        own = [server for server in all_servers(st) if not server.get("app_profile")]
+        if own:
+            path = (CONF_DIR / "service-profile.json").absolute()
+            write_private(path, json.dumps({"outbounds": [{**server["outbound"], "tag": server["tag"]}
+                                                          for server in own]}, ensure_ascii=False, indent=1))
+            return str(path), "AxiOm CLI"
+    return None, None
+
+
+def service_tag_for(st, tag, available):
+    """Тег CLI (или auto) -> тег в группе select службы, либо None, если там такого нет."""
+    if tag == "auto":
+        return SERVICE_AUTO_TAG if SERVICE_AUTO_TAG in available else None
+    server = next((item for item in all_servers(st) if item["tag"] == tag), None)
+    for candidate in ([server.get("display"), server["tag"]] if server else [tag]):
+        if candidate and candidate in available:
+            return candidate
+    return None
+
+
+def service_apply_selection(st, svc, tag=None):
+    """Выбор CLI/приложения -> /v1/select работающей службы. -> выбранный тег службы или None."""
+    tag = tag or selected_server(st, all_servers(st))
+    try:
+        available = {item["tag"] for item in svc.outbounds()}
+    except ServiceError as e:
+        if isinstance(e, ServiceAccessError):
+            raise
+        warn(f"список серверов службы не получен ({e}); выбор не применён")
+        return None
+    wanted = service_tag_for(st, tag, available)
+    if wanted is None:
+        if tag != "auto":
+            warn(f"«{tag}» нет среди серверов, запущенных службой AxiOm; выбор применится при запуске его профиля")
+        return None
+    svc.select(wanted)
+    return wanted
+
+
+def wait_service_state(svc, wanted, timeout, *, started_at=None):
+    """Ждать состояния из wanted -> последнее состояние (dict). После /v1/start «stopped» дольше 1,5 с — отказ."""
+    deadline = time.monotonic() + timeout
+    seen_progress = False
+    while True:
+        status = svc.status()
+        state = status["state"]
+        if state in wanted:
+            return status
+        seen_progress = seen_progress or state in {"starting", "stopping"}
+        if started_at is not None and state == "stopped" and (seen_progress or time.monotonic() - started_at > 1.5):
+            return status
+        if time.monotonic() >= deadline:
+            return status
+        time.sleep(SERVICE_POLL)
+
+
+def legacy_engine_installed():
+    """Юниты/задачи и правило polkit прежнего AxiOm CLI (свой sing-box), которые надо снять."""
+    if IS_MAC:
+        return []
+    if IS_WIN:
+        found = []
+        for name in (BASE, UPDATE):
+            try:
+                if task_listed(name):
+                    found.append(f"задача {name}")
+            except OSError:
+                found.append(f"задача {name} (?)")
+        return found
+    found = [name for name in (UNIT, f"{UPDATE}.service", f"{UPDATE}.timer") if (UNIT_DIR / name).exists()]
+    if BASE == "axiom" and polkit_marker():
+        found.append(str(POLKIT_RULE))
+    return found
+
+
+def legacy_engine_active():
+    if IS_MAC:
+        return False
+    try:
+        if IS_WIN:
+            return task_listed(BASE) and task_running()
+        return (UNIT_DIR / UNIT).exists() and unit_prop("ActiveState") in {"active", "activating", "reloading"}
+    except OSError:
+        return False
+
+
+def service_conflicts(force):
+    """Перед запуском службы: прежний свой движок AxiOm CLI или работающий sbx с TUN."""
+    if force or IS_MAC:
+        return
+    if legacy_engine_active():
+        die(f"работает прежний движок AxiOm CLI ({'задача ' + BASE if IS_WIN else UNIT}) — VPN теперь держит "
+            f"служба AxiOm; снимите его: {BASE} uninstall (или --force)")
+    other = other_brand_active()
+    if other and other["tun"] is not False:
+        die(f"работает {other['name']} с TUN — маршруты подерутся со службой AxiOm; "
+            f"сначала {other['name']} down (или --force)")
+
+
+def service_up(st, svc, a):
+    status = svc.status()
+    if service_on(status):
+        name = status.get("config_name")
+        print("VPN уже включён (служба AxiOm" + (f", профиль {name}" if name else "") + ")")
+        path, wanted = service_profile(st)
+        if wanted and name and wanted != name:
+            print(f"ℹ активный профиль приложения — {wanted}; переключить: {BASE} restart")
+        if (tag := service_apply_selection(st, svc)):
+            print(f"✓ выбор применён: {tag}")
+        return
+    service_conflicts(getattr(a, "force", False))
+    path, name = service_profile(st)
+    if path is None:
+        print("профиль приложения не найден — служба повторит свой последний запуск")
+    started = time.monotonic()
+    svc.start(path, name)
+    status = wait_service_state(svc, {"started"}, SERVICE_READY_TIMEOUT, started_at=started)
+    if status["state"] == "stopped":
+        die(f"служба AxiOm не включила VPN; журнал: {svc.log_file} ({BASE} log)")
+    if status["state"] != "started":
+        warn(f"служба AxiOm ещё запускается ({status['state']}) спустя {SERVICE_READY_TIMEOUT:g} с")
+    else:
+        service_apply_selection(st, svc)
+    print("✓ VPN включён (служба AxiOm)")
+    show_service_status(st, svc)
+
+
+def service_down(st, svc, a):
+    svc.stop()
+    status = wait_service_state(svc, {"stopped"}, SERVICE_STOP_TIMEOUT)
+    if status["state"] != "stopped":
+        warn(f"служба AxiOm ещё останавливается ({status['state']})")
+    print("✓ VPN выключен (служба AxiOm)")
+    if getattr(a, "kill_switch_off", False):
+        svc.killswitch(False)
+        print("✓ kill switch снят")
+    else:
+        print(f"ℹ kill switch служба при выключении не трогает: если он включён в приложении, интернет без VPN "
+              f"закрыт; снять — {BASE} killswitch off")
+
+
+def service_restart(st, svc, a):
+    if svc.status()["state"] != "stopped":
+        svc.stop()
+        status = wait_service_state(svc, {"stopped"}, SERVICE_STOP_TIMEOUT)
+        if status["state"] != "stopped":
+            die(f"служба AxiOm не остановилась ({status['state']})")
+    service_up(st, svc, a)
+
+
+def service_use(st, svc, a):
+    """Выбор: в настройки приложения (как без службы, под замком) и сразу в работающую службу (/v1/select)."""
+    tag = resolve_select(st, a.select)[1] if getattr(a, "select", None) else resolve(st, a.server)
+    app = st.get("_axiom")
+    if app and app.get("root"):
+        options, extras = axiom_menu(all_servers(st))
+        choice = next((key for key, node in options if node == tag), None)
+        if tag == "auto" or choice:
+            axiom_write_selection(app, None if tag == "auto" else tuple(choice))
+            st.pop("axiom_extra", None)
+        elif options and tag in extras:
+            st["axiom_extra"] = {"tag": tag, "prefs": axiom_prefs_now(app)}
+            if own := next((s for s in all_servers(st) if s["tag"] == tag), None):
+                st["axiom_extra"]["ref"] = server_ref(own)
+            warn("свой сервер CLI в профиле приложения отсутствует: служба применит его, только если запущена "
+                 "со своими серверами CLI")
+    st["selected"] = tag
+    remember_choice(st, tag, all_servers(st))
+    save_state(st)
+    if service_on(svc.status()):
+        applied = service_apply_selection(st, svc, tag)
+        print(f"✓ выбран {tag}" + (" (применён в службе AxiOm)" if applied else ""))
+    else:
+        print(f"✓ выбран {tag}")
+
+
+def service_connect(st, svc, a):
+    if getattr(a, "select", None):
+        if a.number is not None:
+            die("укажите либо номер, либо --select")
+        service_use(st, svc, argparse.Namespace(server=None, select=a.select))
+    elif a.number is not None:
+        service_use(st, svc, argparse.Namespace(server=str(a.number), select=None))
+    elif interactive() and cmd_pick(st, a) is None:
+        return
+    service_up(st, svc, a)
+
+
+def service_status_info(st, svc):
+    status = svc.status()
+    on = service_on(status)
+    selection = None
+    if (app := st.get("_axiom")) and app.get("root"):
+        country, protocol, transport = (value or "" for value in axiom_prefs_now(app))
+        selection = {"c": country or AXIOM_AUTO, "p": protocol, "t": transport}
+    return {"vpn": "on" if on else "off", "engine": "service" if on else None, "selection": selection,
+            "server": (status.get("now") or status.get("selected") or None) if on else None, "version": __version__,
+            "service": {key: status.get(key) for key in ("state", "selected", "now", "mode", "version", "config_name")}}
+
+
+def show_service_status(st, svc, status=None):
+    status = status or svc.status()
+    state = status.get("state")
+    label = {"started": "работает", "starting": "запускается", "stopping": "останавливается"}.get(state, "выключен")
+    print(f"состояние:   {label}  (служба AxiOm {status.get('version') or svc.version})")
+    if service_on(status):
+        if status.get("config_name"):
+            print(f"профиль:     {status['config_name']}")
+        if status.get("mode"):
+            print(f"режим:       {SERVICE_MODES.get(status['mode'], status['mode'])}")
+    servers = all_servers(st)
+    if servers:
+        print(f"выбран:      {selected_server(st, servers)}")
+    if service_on(status) and (status.get("now") or status.get("selected")):
+        now = status.get("now") or status.get("selected")
+        print(f"сейчас:      {now}" + (f"  (группа: {status['selected']})"
+                                       if status.get("selected") not in (None, "", now) else ""))
+    if left := legacy_engine_installed():
+        print(f"внимание:    остались {', '.join(left)} прежнего AxiOm CLI — снять: {BASE} uninstall")
+
+
+def service_latencies(st, svc, servers):
+    """Задержки из группы select работающей службы -> {тег CLI: мс (-1 — недоступен)}."""
+    try:
+        if not service_on(svc.status()):
+            return {}
+        delays = {item["tag"]: item.get("delay") for item in svc.outbounds()}
+    except ServiceError as e:
+        if isinstance(e, ServiceAccessError):
+            raise
+        return {}
+    out = {}
+    for server in servers:
+        delay = delays.get(server.get("display") or server["tag"], delays.get(server["tag"]))
+        if is_int(delay) and delay > 0:
+            out[server["tag"]] = -1 if delay >= SERVICE_DELAY_FAIL else delay
+    return out
+
+
+def service_test(st, svc, a):
+    servers = numbered_servers(st, all_servers(st))
+    indices = {s["tag"]: i for i, s in enumerate(servers, 1)}
+    if a.filter:
+        servers = [s for s in servers if a.filter.lower() in s["tag"].lower()]
+    if not servers:
+        die("нечего проверять")
+    if not service_on(svc.status()):
+        die(f"задержки в режиме службы проверяет служба AxiOm, а VPN выключен: {BASE} up "
+            f"(временный sing-box CLI больше не запускается)")
+    names = {s["tag"]: s.get("display") or s["tag"] for s in servers}
+    before = {item["tag"]: item.get("delay") for item in svc.outbounds()}
+    reply = svc.urltest()
+    if isinstance(reply, list) and all(isinstance(item, dict) for item in reply):
+        delays = {item.get("tag"): item.get("delay") for item in reply}     # ответ с задержками — сразу
+    else:
+        deadline = time.monotonic() + a.timeout + 1   # иначе проверка идёт в фоне: ждём, пока обновятся задержки
+        while True:
+            delays = {item["tag"]: item.get("delay") for item in svc.outbounds()}
+            if all(delays.get(name) not in (None, 0, before.get(name)) for name in names.values()):
+                break
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.5)
+    results = {}
+    for tag, name in names.items():
+        delay = delays.get(name)
+        results[tag] = delay if is_int(delay) and 0 < delay < SERVICE_DELAY_FAIL else -1
+    st["latency"].update(results)
+    save_state(st)
+    for tag, ms in sorted(results.items(), key=lambda r: (r[1] < 0, r[1])):
+        print(f"{indices[tag]:>4}  {tag:<34} {'недоступен' if ms < 0 else f'{ms} мс':>10}")
+
+
+def service_ip(st, svc, a):
+    status = svc.status()
+    if not service_on(status):
+        die(f"VPN выключен: {BASE} up")
+    if status.get("mode") == "tun":
+        handler = urllib.request.ProxyHandler({})     # весь трафик и так идёт в TUN
+    else:
+        app = st.get("_axiom") or {}
+        port = (app.get("prefs") or {}).get(app.get("prefix", "flutter.") + "mixed-port")
+        port = port if is_int(port) and 0 < port < 65536 else 23334     # mixed-port приложения по умолчанию
+        handler = urllib.request.ProxyHandler({p: f"http://127.0.0.1:{port}" for p in ("http", "https")})
+    try:
+        with urllib.request.build_opener(handler).open("https://ipinfo.io/json", timeout=10) as r:
+            j = json.loads(r.read())
+        print(f"{j.get('ip')}  {j.get('country', '')} {j.get('city', '')}  {j.get('org', '')}")
+    except (urllib.error.URLError, OSError) as e:
+        die(f"через VPN не получилось: {e}")
+
+
+def service_log(st, svc, a):
+    tail_file(svc.log_file, a.lines, a.follow)
+
+
+def service_install(st, svc, a, command):
+    print(f"VPN держит служба AxiOm {svc.version} ({svc.directory}): её ставит и снимает установщик приложения "
+          f"AxiOm, запускается она сама при загрузке; {BASE} {command} ничего не устанавливает")
+    if left := legacy_engine_installed():
+        print(f"остались {', '.join(left)} прежнего AxiOm CLI — снять: {BASE} uninstall")
+    if command == "enable" and getattr(a, "now", False):
+        service_up(st, svc, argparse.Namespace(force=False))
+
+
+def service_uninstall(st, svc, a):
+    left = legacy_engine_installed()
+    if not left:
+        print(f"юнитов и задач прежнего AxiOm CLI нет; служба AxiOm удаляется вместе с приложением AxiOm, "
+              f"подписки и настройки CLI остались в {CONF_DIR}")
+        return
+    print(f"снимаю прежний движок AxiOm CLI: {', '.join(left)}")
+    uninstall_own_engine(st)
+    print("служба AxiOm не тронута: её удаляет установщик приложения AxiOm")
+
+
+def cmd_killswitch(st, a):
+    svc = st.get("_service")
+    if not svc:
+        die("kill switch есть только у службы AxiOm (приложение AxiOm ≥ 5.1)")
+    if a.state is None:
+        die(f"{BASE} killswitch on|off (состояние показывает приложение AxiOm)")
+    svc.killswitch(a.state == "on")
+    print("✓ kill switch " + ("включён: без VPN интернет закрыт" if a.state == "on" else "снят"))
+
+
+SERVICE_UNSUPPORTED = {"mode", "route", "rule", "config", "probe", "core"}
+MAC_SERVICE_COMMANDS = {"up", "down", "disconnect", "restart", "connect", "status", "ip", "test", "probe", "log",
+                        "enable", "disable", "install", "uninstall", "config", "mode", "route", "rule", "core",
+                        "killswitch"}
+
+
+def service_unsupported(command):
+    die(f"{BASE} {command}: в режиме службы AxiOm режим, маршрутизацию, правила и ядро задаёт приложение AxiOm "
+        f"(настройки приложения); свой sing-box CLI не используется")
 
 
 def update_arguments(parser, *, self_update=False):
@@ -4986,6 +5614,8 @@ def run_cli(argv):
     x.set_defaults(func=cmd_up)
     x = sp.add_parser("down", aliases=["disconnect"], help="выключить VPN")
     x.add_argument("--intent", help=argparse.SUPPRESS)
+    x.add_argument("-k", "--kill-switch-off", action="store_true",
+                   help="служба AxiOm: заодно снять kill switch (иначе он остаётся, как при сбое)")
     x.set_defaults(func=cmd_down)
     x = sp.add_parser("restart", help="перезапустить")
     x.add_argument("-f", "--force", action="store_true", help="даже если работает другой VPN")
@@ -4995,6 +5625,9 @@ def run_cli(argv):
     x.add_argument("--json", action="store_true", help="машинный вывод")
     x.set_defaults(func=cmd_status)
     sp.add_parser("ip", help="внешний IP через VPN").set_defaults(func=cmd_ip)
+    x = sp.add_parser("killswitch", help="служба AxiOm: kill switch on|off")
+    x.add_argument("state", nargs="?", choices=["on", "off"])
+    x.set_defaults(func=cmd_killswitch)
     x = sp.add_parser("probe", help="проверить ядро, TUN и подписку без перехвата трафика")
     x.add_argument("-a", "--all", action="store_true", help="проверить все серверы")
     x.set_defaults(func=cmd_probe)
@@ -5056,6 +5689,16 @@ def run_cli(argv):
                         raise
                     warn(f"данные приложения AxiOm недоступны: {e}")
                     st["_axiom"] = empty_axiom_context()
+            st["_service"] = locate_service()    # есть служба AxiOm — движок она, своего sing-box нет
+        if IS_MAC and not st.get("_service") and a.cmd in MAC_SERVICE_COMMANDS:
+            if a.cmd == "status" and a.json:
+                print(json.dumps({"vpn": "off", "engine": None, "selection": None, "server": None,
+                                  "version": __version__, "service": None}))
+                return
+            die(NO_SERVICE_MESSAGE if branded else
+                "в macOS свой движок sbx не запускается: там работает только AxiOm CLI (имя axiom) со службой AxiOm")
+        if st.get("_service") and a.cmd in SERVICE_UNSUPPORTED:
+            service_unsupported(a.cmd)
         if not STATE_FILE.exists():
             save_state(st)
         if st.get("pending_fetch") and a.cmd not in SERVICE_ONLY_COMMANDS | {"status", "sub", "update", "import"}:
