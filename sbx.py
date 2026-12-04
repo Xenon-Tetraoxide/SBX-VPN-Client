@@ -70,6 +70,7 @@ __version__ = "1.4.1"
 
 HOME = Path.home()
 IS_WIN = os.name == "nt"
+IS_MAC = sys.platform == "darwin"
 
 
 def axiom_mode(argv0=None):
@@ -81,9 +82,12 @@ def axiom_mode_without_env(argv0):
     return re.split(r"[/\\]", str(argv0))[-1].lower() in {"axiom", "axiom.exe", "axiom.py"}
 
 
-def platform_paths(home, env, windows, axiom=False):
+def platform_paths(home, env, windows, axiom=False, macos=False):
     """-> (каталог настроек, рабочий каталог, каталог ядра). AxiOm живёт отдельно от sbx."""
     override = env.get("SBX_HOME")
+    if macos and axiom:    # macOS: только AxiOm со службой; свой движок там не запускается
+        config = Path(override or home / "Library/Application Support/AxiOm/cli")
+        return config, config / "work", None
     if windows:
         roaming = Path(env.get("APPDATA") or home / "AppData/Roaming")
         local = Path(env.get("LOCALAPPDATA") or home / "AppData/Local")
@@ -111,12 +115,13 @@ def identity_names(axiom):
             "tun": "axiom0" if axiom else "sbx0"}
 
 
-def configure_identity(axiom, env=None, windows=None):
+def configure_identity(axiom, env=None, windows=None, macos=None):
     global CONF_DIR, WORK_DIR, CORE_DIR, STATE_FILE, SUBS_DIR, RULESET_DIR, CONFIG_FILE, SING_BOX, LOG_FILE
     global BASE, UNIT, UPDATE, PROBE_IF, PROBE_UNIT, DEFAULT_TUN
     env = os.environ if env is None else env
     windows = IS_WIN if windows is None else windows
-    CONF_DIR, WORK_DIR, CORE_DIR = platform_paths(HOME, env, windows, axiom)
+    macos = IS_MAC if macos is None else macos
+    CONF_DIR, WORK_DIR, CORE_DIR = platform_paths(HOME, env, windows, axiom, macos)
     STATE_FILE = CONF_DIR / "state.json"
     SUBS_DIR = CONF_DIR / "subs"
     RULESET_DIR = CONF_DIR / "rulesets"
@@ -288,6 +293,12 @@ def hwid():
         with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Cryptography",
                             access=winreg.KEY_READ | winreg.KEY_WOW64_64KEY) as key:
             mid = winreg.QueryValueEx(key, "MachineGuid")[0]
+    elif IS_MAC:
+        out = run(["ioreg", "-rd1", "-c", "IOPlatformExpertDevice"], capture_output=True).stdout
+        found = re.search(r'"IOPlatformUUID"\s*=\s*"([^"]+)"', out)
+        if not found:
+            raise ValueError("ioreg не вернул IOPlatformUUID")
+        mid = found.group(1)
     else:
         mid = Path("/etc/machine-id").read_text().strip()
     return hashlib.sha256(mid.encode()).hexdigest()[:16]
@@ -296,12 +307,24 @@ def hwid():
 def os_version():
     if IS_WIN:
         return platform.version()
+    if IS_MAC:
+        version = platform.mac_ver()[0]
+        if not version:
+            try:
+                version = run(["sw_vers", "-productVersion"], check=False, capture_output=True).stdout.strip()
+            except OSError:
+                version = ""
+        return f"macOS {version}".strip()
     try:
         rel = Path("/etc/os-release").read_text()
         name = re.search(r'^NAME="?([^"\n]+)', rel, re.M)
         return name.group(1) if name else "Linux"
     except OSError:
         return "Linux"
+
+
+def device_os():
+    return "Windows" if IS_WIN else "macOS" if IS_MAC else "Linux"
 
 
 def b64decode(s):
@@ -601,11 +624,13 @@ def replace_update(download, target, executable):
 
 def sudo_replace_update(download, target):
     mode = f"{stat.S_IMODE(target.stat().st_mode):04o}"
-    temp = run(sudo_cmd("mktemp", "-p", str(target.parent), ".sbx-update.XXXXXXXX"),
+    # macOS: BSD mktemp без -p и mv без -T
+    temp = run(sudo_cmd(*(["mktemp", str(target.parent / ".sbx-update.XXXXXXXX")] if IS_MAC else
+                          ["mktemp", "-p", str(target.parent), ".sbx-update.XXXXXXXX"])),
                capture_output=True).stdout.strip()
     try:
         run(sudo_cmd("install", "-m", mode, "--", str(download), temp))
-        run(sudo_cmd("mv", "-T", "--", temp, str(target)))
+        run(sudo_cmd("mv", "-f" if IS_MAC else "-T", "--", temp, str(target)))
     finally:
         run(sudo_cmd("rm", "-f", "--", temp), check=False)
 
@@ -1084,7 +1109,7 @@ def fetch_sub(st, sub):
         return servers, errors, stubs, {"updated": int(time.time()), "format": fmt, "title": ""}
     headers = {"User-Agent": sub.get("ua") or st["settings"]["ua"], "Accept": "*/*"}
     if sub.get("hwid", True):
-        headers.update({"x-hwid": hwid(), "x-device-os": "Windows" if IS_WIN else "Linux",
+        headers.update({"x-hwid": hwid(), "x-device-os": device_os(),
                         "x-ver-os": os_version(), "x-device-model": socket.gethostname()})
     req = urllib.request.Request(sub["url"], headers=headers)
     with urllib.request.urlopen(req, timeout=30) as r:
@@ -1161,6 +1186,7 @@ AXIOM_HEADERS = {"profile-title", "content-disposition", "subscription-userinfo"
 AXIOM_PREFS = ("server_selector_country", "server_selector_protocol", "server_selector_transport")
 AXIOM_AUTO = "__auto__"
 AXIOM_FILE = "shared_preferences.json"
+MACOS_BUNDLE_ID = "app.axiom.vpn"   # macOS: каталог данных и домен NSUserDefaults приложения
 
 
 APP_LOCATION_MAX_AGE_MS = 24 * 3600 * 1000
@@ -1222,6 +1248,9 @@ def axiom_locations():
         exe = Path(sys.executable if frozen_windows() else sys.argv[0]).absolute().parent
         portable = [exe / "axiom_portable_data", exe.parent / "axiom_portable_data",
                     exe / "hiddify_portable_data", exe.parent / "hiddify_portable_data"]
+    elif IS_MAC:
+        # path_provider getApplicationSupportDirectory без песочницы: ~/Library/Application Support/<bundle id>
+        installed = [HOME / "Library/Application Support" / MACOS_BUNDLE_ID]
     else:
         share = Path(os.environ.get("XDG_DATA_HOME") or HOME / ".local/share")
         installed = [share / "app.axiom", share / "app.hiddify.com", share / "hiddify"]
@@ -1239,6 +1268,9 @@ def axiom_locations():
     if root is None:
         return None
     prefs = root / AXIOM_FILE
+    if IS_MAC and not prefs.exists():
+        # shared_preferences в macOS — NSUserDefaults (~/Library/Preferences/<bundle id>.plist), а не JSON
+        prefs = HOME / "Library/Preferences" / f"{MACOS_BUNDLE_ID}.plist"
     is_portable = root.name in {"axiom_portable_data", "hiddify_portable_data"}
     if is_portable and not prefs.exists() and IS_WIN:
         prefs = next((path / AXIOM_FILE for path in installed if (path / AXIOM_FILE).is_file()),
@@ -1247,7 +1279,24 @@ def axiom_locations():
             "sync_dir": root / "cli-sync"}
 
 
+def defaults_domain(path):
+    """Домен `defaults` для файла настроек macOS: стандартный — id приложения, иной — путь без .plist."""
+    return path.stem if path.parent == HOME / "Library/Preferences" else str(path.with_suffix(""))
+
+
 def read_axiom_prefs(path):
+    if path.suffix == ".plist":
+        # NSUserDefaults читаются через cfprefsd (`defaults export`): файл на диске может отставать
+        import plistlib
+        r = run(["defaults", "export", defaults_domain(path), "-"], check=False, capture_output=True)
+        if r.returncode:
+            if not path.exists():
+                return {}
+            raise ValueError(f"defaults export {defaults_domain(path)}: {(r.stderr or r.stdout).strip()}")
+        prefs = plistlib.loads(r.stdout.encode("utf-8"))
+        if not isinstance(prefs, dict):
+            raise ValueError("настройки AxiOm не являются словарём")
+        return prefs
     try:
         text = path.read_text(encoding="utf-8-sig")
     except FileNotFoundError:
@@ -1464,7 +1513,7 @@ def epoch_date(value):
 def axiom_fetch(url):
     if urllib.parse.urlsplit(url).scheme not in {"http", "https"}:
         raise ValueError("профиль AxiOm должен иметь URL http:// или https://")
-    os_name = "windows" if IS_WIN else "linux"
+    os_name = "windows" if IS_WIN else "macos" if IS_MAC else "linux"   # как Platform.operatingSystem у приложения
     ua = f"AxiOm/{AXIOM_UA_VERSION} v2 ({os_name}) like ClashMeta v2ray sing-box"
     req = urllib.request.Request(url, headers={"User-Agent": ua})
     with urllib.request.urlopen(req, timeout=30) as response:
@@ -1990,12 +2039,19 @@ def axiom_write_selection(app, choice):
     if not app["root"]:
         return
     path = app["prefs_path"]
-    with file_lock(path.with_name(path.name + ".sbx-lock")):   # замок привязан к самому файлу настроек
+    plist = path.suffix == ".plist"
+    # замок привязан к самому файлу настроек; в ~/Library/Preferences чужих файлов не кладём
+    lock = CONF_DIR / "prefs.sbx-lock" if plist else path.with_name(path.name + ".sbx-lock")
+    with file_lock(lock):
         prefs = read_axiom_prefs(path)
         keys = AXIOM_PREFS if choice else AXIOM_PREFS[:1]
-        for key, value in zip(keys, choice or (AXIOM_AUTO,)):
-            prefs[app["prefix"] + key] = value
-        write_private(path, json.dumps(prefs, ensure_ascii=False))
+        changes = {app["prefix"] + key: value for key, value in zip(keys, choice or (AXIOM_AUTO,))}
+        prefs.update(changes)
+        if plist:
+            for key, value in changes.items():
+                run(["defaults", "write", defaults_domain(path), key, "-string", value])
+        else:
+            write_private(path, json.dumps(prefs, ensure_ascii=False))
     app["prefs"] = prefs
 
 

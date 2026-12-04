@@ -26,3 +26,4 @@ def isolated_identity(monkeypatch, tmp_path_factory):
     monkeypatch.setattr(sbx, 'AXIOM_DB_TIMEOUT', 0.05)
     monkeypatch.setattr(sbx, 'NO_ELEVATE', False)
     monkeypatch.setattr(sbx, 'PARENT_INTERACTIVE', False)
+    monkeypatch.setattr(sbx, 'IS_MAC', False)       # поведение не зависит от ОС, на которой идут тесты
