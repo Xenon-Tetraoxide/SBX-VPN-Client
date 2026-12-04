@@ -2,7 +2,8 @@
 """sbx — консольный VPN-клиент поверх sing-box: подписки, выбор сервера, автозапуск.
 
 Движок — sing-box; sbx собирает конфиг и управляет systemd в Linux или задачей
-Планировщика в Windows. Из подписки берутся лишь сами серверы
+Планировщика в Windows. Под именем axiom при установленной службе AxiOm (axiom-service)
+движок — она: CLI лишь её клиент (HTTP API на 127.0.0.1), в том числе в macOS. Из подписки берутся лишь сами серверы
 (outbound'ы): панели часто отдают конфиг в устаревшем формате полей, который
 свежий sing-box уже не принимает, поэтому DNS, TUN и маршрутизация свои.
 
@@ -66,7 +67,7 @@ from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
-__version__ = "1.4.1"
+__version__ = "1.4.2"
 
 HOME = Path.home()
 IS_WIN = os.name == "nt"

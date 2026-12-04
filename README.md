@@ -182,7 +182,49 @@ sbx --version
   установленного конфига (юнит `ExecStart -c …`, действие задачи Windows); не прочитался — это конфликт.
   Перед изменением общего выбора лучше закрыть окно приложения: оно кэширует настройки.
 
-### Синхронизация с приложением AxiOm (рабочий стол, протокол v2, нужен SBX ≥ 1.4.0)
+### Служба AxiOm (приложение AxiOm ≥ 5.1, SBX ≥ 1.4.2)
+
+С 5.1 ядро AxiOm на ПК — системная служба `axiom-service` от root/SYSTEM; приложение и CLI — её клиенты.
+Если служба установлена, `axiom` **не запускает свой sing-box**: VPN включает и выключает служба, а CLI
+ходит в её HTTP API на `127.0.0.1:23091` (`Authorization: Bearer <секрет>`).
+
+- Служба находится по `service.json` в её каталоге: Windows `%ProgramData%\AxiOm\service`,
+  Linux `/var/lib/axiom-service`, macOS `/Library/Application Support/AxiOm/service`
+  (`SBX_AXIOM_SERVICE_DIR` — другой каталог). Секрет (`client.secret`) читает только владелец службы —
+  пользователь, для которого установлено приложение; под другим пользователем CLI сообщает
+  «нет доступа к службе AxiOm: … CLI запущен не владельцем службы». Секрет меняется при каждом запуске
+  службы; на ответ 401 CLI перечитывает его один раз.
+- `axiom up` / `connect [N]` → `/v1/start` с абсолютным путём `configs/<id>.json` активного профиля
+  приложения и его именем. Приложения нет, а свои серверы CLI есть — их outbound'ы пишутся в
+  `<каталог CLI>/service-profile.json` и запускаются они; нет ничего — пустой запрос (служба повторяет
+  последний запуск). После старта выбор (настройки приложения или CLI) уходит в `/v1/select`;
+  авто — тег `lowest` (urltest ядра).
+- `axiom use НОМЕР|ИМЯ|auto`, `use --select "C|P|T"`, `pick`, `connect --select …` — выбор пишется в
+  настройки приложения (как без службы, под замком; в macOS — NSUserDefaults через `defaults`),
+  а при включённом VPN сразу применяется `/v1/select`. Приложение отражает выбор службы у себя само.
+- `axiom down` / `disconnect` → `/v1/stop`. Kill switch служба при этом **не трогает** (как при сбое
+  приложения): если он включён, интернет без VPN закрыт. `axiom down -k` (`--kill-switch-off`) или
+  `axiom killswitch off` его снимают, `axiom killswitch on` — включает (`/v1/killswitch`).
+- `axiom status [--json]`, `ls`, `test`, `ip`, `log` — по `/v1/status`, `/v1/outbounds`, `/v1/urltest`
+  и журналу службы (`log_file` из `service.json`). `status --json` прежнего вида
+  (`engine` = `"service"`, пока VPN включён, иначе `null`) плюс объект `service`
+  (`state`, `selected`, `now`, `mode`, `version`, `config_name`). `test` работает при включённом VPN:
+  временный sing-box в режиме службы не поднимается.
+- `install`, `enable`, `disable` ничего не ставят: службу ставит и снимает установщик приложения
+  (Windows — установщик, Linux — пакет, macOS — приложение при первом запуске). `axiom uninstall` снимает
+  только то, что осталось от прежних версий CLI (`axiom.service`, `axiom-update.*`, правило polkit, задачи
+  `axiom`/`axiom-update`); прежний движок CLI, если работает, мешает `axiom up` (сначала `axiom uninstall`).
+- `mode`, `route`, `rule`, `config`, `probe`, `core` в режиме службы отключены: режим, маршрутизацию и
+  правила задаёт приложение. `sub`, `import`, `update`, `set` работают с подписками как раньше.
+- Замки и намерения `cli-sync/` (`start.lock`, `vpn-intent.json`, `control.json`) в режиме службы не
+  используются — состояние одно, в службе. Нужен только `app-location.json`.
+- **macOS** — только этот режим: данные приложения `~/Library/Application Support/app.axiom.vpn`,
+  настройки — NSUserDefaults `app.axiom.vpn`, каталог CLI `~/Library/Application Support/AxiOm/cli`.
+  Нет службы — `axiom up` и другие команды движка просят установить приложение AxiOm; systemd и свой
+  sing-box на macOS не используются. Под именем `sbx` на macOS движка нет.
+- Без службы (Linux, Windows) `axiom` работает по-старому — своим движком и с синхронизацией ниже.
+
+### Синхронизация с приложением AxiOm (рабочий стол, протокол v2, нужен SBX ≥ 1.4.0; без службы AxiOm)
 
 VPN один: работает либо движок приложения, либо движок CLI. Обмен идёт файлами в каталоге `cli-sync/`.
 Где он, сообщает приложение: `<каталог CLI>/app-location.json` (каталог поддержки, каталог синхронизации,
