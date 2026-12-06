@@ -199,7 +199,7 @@ def test_locate_reads_port_and_relative_secret(tmp_path):
     assert service.log_file == tmp_path / 'data' / 'box.log'
     with pytest.raises(sbx.ServiceError, match='не запущена'):    # секрета нет — служба не запускалась
         service.secret()
-    (tmp_path / 'service.json').write_text('{"v": 2}')
+    (tmp_path / 'service.json').write_text('{"v": 3}')
     with pytest.raises(sbx.ServiceError, match='неизвестного формата'):
         sbx.locate_service(tmp_path).status()
 
@@ -226,6 +226,8 @@ def test_unauthorized_rereads_rotated_secret_then_fails(service_dir, fake):
     assert service.status()['state'] == 'stopped'
     fake.secret = 'cd' * 32                                  # служба перезапустилась с новым секретом
     (service_dir / 'client.secret').write_text(fake.secret)
+    manifest = service_dir / 'service.json'                  # и после него — service.json
+    manifest.write_text(manifest.read_text())
     assert service.status()['state'] == 'stopped'
     assert [auth for *_, auth in fake.requests] == [f'Bearer {SECRET}', f'Bearer {SECRET}', f'Bearer {fake.secret}']
     fake.secret = 'ef' * 32                                  # секрет в файле не совпадает — 401 насовсем

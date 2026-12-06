@@ -48,6 +48,7 @@ import secrets
 import shutil
 import signal
 import socket
+import ssl
 import sqlite3
 import stat
 import subprocess
@@ -2958,8 +2959,21 @@ def service_start_hint():
 
 
 def service_open(request, timeout):
-    """HTTP к службе на 127.0.0.1: мимо прокси из окружения (тесты подменяют эту функцию)."""
-    return urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=timeout)
+    """HTTP к службе на 127.0.0.1: мимо прокси из окружения (тесты подменяют эту функцию). HTTPS — только с
+    сертификатом службы из service.json (request.axiom_tls): сервер, который его не предъявит, секрета не получит."""
+    handlers = [urllib.request.ProxyHandler({})]
+    if (context := getattr(request, "axiom_tls", None)) is not None:
+        handlers.append(urllib.request.HTTPSHandler(context=context))
+    return urllib.request.build_opener(*handlers).open(request, timeout=timeout)
+
+
+def service_tls_context(cert_pem):
+    """TLS к службе: доверие только её сертификату (служба создаёт новый при каждом запуске и публикует его в
+    service.json, который пишет только root/SYSTEM), без системных корневых. Имя — 127.0.0.1 (SAN службы)."""
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    context.load_verify_locations(cadata=cert_pem)
+    return context
 
 
 class AxiomService:
@@ -2967,10 +2981,22 @@ class AxiomService:
         self.directory, self.info, self.error = Path(directory), info if isinstance(info, dict) else {}, error
         port = self.info.get("http_port")
         self.port = port if is_int(port) and 0 < port < 65536 else SERVICE_HTTP_PORT
+        # Служба с TLS (service.json v2: tls_cert, порт от ОС) — https с проверкой сертификата; без tls_cert —
+        # старая служба на http. Порт без tls_cert не угадываем: службе с TLS он всегда известен.
+        cert = self.info.get("tls_cert")
+        self.tls = None
+        if isinstance(cert, str) and "-----BEGIN CERTIFICATE-----" in cert:
+            try:
+                self.tls = service_tls_context(cert)
+            except (ssl.SSLError, ValueError) as e:
+                self.error = self.error or ServiceError(f"service.json: сертификат службы AxiOm не читается ({e})")
+            if not (is_int(port) and 0 < port < 65536):
+                self.error = self.error or ServiceError("service.json: нет http_port службы AxiOm")
         secret = self.info.get("secret_file")
         secret = Path(secret) if isinstance(secret, str) and secret else Path("client.secret")
         self.secret_path = secret if secret.is_absolute() else self.directory / secret
         self._secret = None
+        self._confirmed = None   # секрет, проверенный sync() вместе с адресом (service.json) того же запуска
 
     @property
     def version(self):
@@ -2992,6 +3018,45 @@ class AxiomService:
                                   f"Запустите его от пользователя, для которого установлено приложение AxiOm, "
                                   f"или переустановите службу из приложения")
 
+    def reload(self):
+        """Перечитать service.json: порт и TLS — как у службы сейчас."""
+        current = locate_service(self.directory)
+        if current is None:
+            raise ServiceError(f"служба AxiOm не найдена ({self.directory / 'service.json'}): {service_start_hint()}")
+        if current.error:
+            raise current.error
+        self.info, self.port, self.tls, self.secret_path = current.info, current.port, current.tls, current.secret_path
+
+    def sync(self):
+        """Адрес (service.json) и секрет одного запуска службы. Служба при старте пишет секрет, потом service.json:
+        в промежутке service.json прежний (у старой службы — http на порту, который мог занять кто угодно), и
+        новый секрет не должен уйти туда.
+          v2: service.json несёт SHA-256 секрета — шлём только секрет с этим хешем;
+          v1 (старая служба, хеша нет): service.json не менялся, пока читали секрет."""
+        deadline = time.monotonic() + SERVICE_READY_TIMEOUT
+        self._secret = self._confirmed = None
+        try:
+            while True:
+                self.reload()
+                before = self.info
+                secret = self.secret(fresh=True)
+                want = self.info.get("secret_sha256")
+                if isinstance(want, str) and want:
+                    ok = hashlib.sha256(secret.encode("ascii")).hexdigest() == want.lower()
+                else:
+                    self.reload()
+                    ok = self.info == before
+                if ok:
+                    self._confirmed = secret
+                    return secret
+                self._secret = None
+                if time.monotonic() >= deadline:
+                    raise ServiceError(f"служба AxiOm не закончила запуск: {service_start_hint()}")
+                time.sleep(SERVICE_POLL)
+        except BaseException:
+            self._secret = self._confirmed = None  # секрет без подтверждённого адреса не кэшируем: следующий call() начнёт заново
+            raise
+
     def secret(self, fresh=False):
         if self.error:
             raise self.error
@@ -3012,13 +3077,16 @@ class AxiomService:
     def call(self, method, path, body=None, timeout=SERVICE_TIMEOUT):
         """Запрос к API службы -> разобранный JSON или None. 401 — секрет перечитывается один раз
         (служба создаёт новый при каждом запуске)."""
-        secret = self.secret()
+        # Первый запрос — адрес и секрет заново и вместе: служба могла обновиться после locate_service.
+        secret = self._confirmed if self._confirmed is not None else self.sync()
         for attempt in range(2):
             request = urllib.request.Request(
-                f"http://127.0.0.1:{self.port}{path}", method=method,
+                f"{'https' if self.tls else 'http'}://127.0.0.1:{self.port}{path}", method=method,
                 data=json.dumps(body).encode() if body is not None else (b"" if method == "POST" else None),
                 headers={"Authorization": f"Bearer {secret}", "Content-Type": "application/json",
                          "User-Agent": f"axiom-cli/{__version__}"})
+            if self.tls:
+                request.axiom_tls = self.tls
             try:
                 with service_open(request, timeout) as response:
                     data = response.read()
@@ -3028,12 +3096,21 @@ class AxiomService:
                 except (ValueError, AttributeError, OSError):
                     detail = None
                 if e.code == 401:
-                    if attempt == 0 and (fresh := self.secret(fresh=True)) != secret:
+                    # Новый секрет — служба перезапущена (могла стать новой версией с TLS и другим портом):
+                    # секрет только вместе с её service.json (sync), а не по старому адресу.
+                    if attempt == 0 and (fresh := self.sync()) != secret:
                         secret = fresh
                         continue
                     raise self.access_error("служба не приняла секрет (HTTP 401)")
                 raise ServiceError(f"служба AxiOm: {detail or e.reason} (HTTP {e.code}, {method} {path})")
             except urllib.error.URLError as e:
+                # Порт выдаёт ОС: после перезапуска служба на другом порту и с другим сертификатом.
+                if attempt == 0:
+                    before = (self.port, self.info.get("tls_cert"))
+                    fresh = self.sync()
+                    if (self.port, self.info.get("tls_cert")) != before:
+                        secret = fresh
+                        continue
                 raise ServiceError(f"служба AxiOm не отвечает на 127.0.0.1:{self.port} ({e.reason}): "
                                    f"{service_start_hint()}")
             except (OSError, TimeoutError) as e:
@@ -3098,9 +3175,17 @@ def locate_service(directory=None):
         return service
     except (OSError, ValueError) as e:
         return AxiomService(directory, {}, ServiceError(f"служба AxiOm: {path} не прочитан ({e})"))
-    if not isinstance(info, dict) or not is_v1(info.get("v")):
-        return AxiomService(directory, {}, ServiceError(f"служба AxiOm: {path} неизвестного формата (нужно v=1)"))
-    return AxiomService(directory, info)
+    # v=1 — служба без TLS (порты 23090/23091), v=2 — TLS (tls_cert) и порты от ОС.
+    version = info.get("v") if isinstance(info, dict) else None
+    if not (is_v1(version) or (is_int(version) and version == 2)):
+        return AxiomService(directory, {}, ServiceError(f"служба AxiOm: {path} неизвестного формата (нужно v=1 или v=2)"))
+    service = AxiomService(directory, info)
+    if version == 2 and not service.error:
+        if service.tls is None:
+            service.error = ServiceError(f"служба AxiOm: в {path} нет сертификата службы (tls_cert)")
+        elif not re.fullmatch(r"[0-9a-fA-F]{64}", str(info.get("secret_sha256", ""))):
+            service.error = ServiceError(f"служба AxiOm: в {path} нет хеша секрета (secret_sha256)")
+    return service
 
 
 def service_on(status):
