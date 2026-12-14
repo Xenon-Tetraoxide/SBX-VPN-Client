@@ -68,7 +68,7 @@ from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
-__version__ = "1.4.2"
+__version__ = "1.4.3"
 
 HOME = Path.home()
 IS_WIN = os.name == "nt"
